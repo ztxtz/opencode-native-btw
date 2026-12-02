@@ -4,9 +4,8 @@ export type BtwChatModel = {
   readonly variant?: string
 }
 
-/** One chat as the session store keeps it. */
-export type BtwSavedChat = {
-  readonly id: string
+/** One question and its eventual answer in an isolated side thread. */
+export type BtwTurn = {
   readonly question: string
   readonly answer?: string
   readonly agent?: string
@@ -15,11 +14,18 @@ export type BtwSavedChat = {
   readonly duration?: number
 }
 
+/** Root fields retain the original exchange; turns, when present, contains the full conversation. */
+export type BtwSavedChat = BtwTurn & {
+  readonly id: string
+  readonly turns?: readonly BtwTurn[]
+}
+
 type ChatInfo = {
   readonly question: string
   readonly created?: number
   readonly agent?: string
   readonly model?: BtwChatModel
+  readonly turns: readonly BtwTurn[]
 }
 
 /**
@@ -52,6 +58,16 @@ export type BtwState =
 type ActiveState = Extract<BtwState, { status: "active" }>
 
 export type BtwEvent =
+  | {
+      readonly type: "chat.followed-up"
+      readonly sessionKey: string
+      readonly id: string
+      readonly question: string
+      readonly created: number
+      readonly saved?: BtwSavedChat
+      readonly agent?: string
+      readonly model?: BtwChatModel
+    }
   | {
       readonly type: "chat.asked"
       readonly sessionKey: string
@@ -106,7 +122,9 @@ export type BtwEffect =
       readonly id: string
       readonly attempt: number
       readonly question: string
+      readonly history?: readonly BtwTurn[]
     }
+  | { readonly type: "persist-turns"; readonly id: string; readonly turns: readonly BtwTurn[] }
   | {
       readonly type: "persist-answer"
       readonly id: string
@@ -137,6 +155,8 @@ export function transitionBtw(state: BtwState, event: BtwEvent): BtwTransition {
 
   if (event.type === "chat.asked") return asked(state, event)
 
+  if (event.type === "chat.followed-up") return followedUp(state, event)
+
   if (event.type === "chat.retried") return retried(state, event)
 
   if (event.type === "chat.removed") return removed(state, event.sessionKey, event.id)
@@ -147,7 +167,7 @@ export function transitionBtw(state: BtwState, event: BtwEvent): BtwTransition {
 
   if (chat?.status !== "running" || chat.attempt !== event.attempt) return next(state)
 
-  const info = { question: chat.question, created: chat.created, agent: chat.agent, model: chat.model }
+  const info = { question: chat.question, created: chat.created, agent: chat.agent, model: chat.model, turns: chat.turns }
   const abort: BtwEffect = { type: "abort", attempt: chat.attempt }
 
   if (event.type === "generate.failed") {
@@ -167,9 +187,17 @@ export function transitionBtw(state: BtwState, event: BtwEvent): BtwTransition {
 
   const duration = Math.max(0, event.now - chat.started)
 
-  return next(put(state, event.sessionKey, event.id, { ...info, status: "answered", answer, duration }), [
+  const turns = chat.turns.map((turn, index) =>
+    index === chat.turns.length - 1 ? { ...turn, answer, duration } : turn,
+  )
+
+  const last = turns.at(-1)
+
+  return next(put(state, event.sessionKey, event.id, { ...info, turns, status: "answered", answer, duration }), [
     abort,
-    { type: "persist-answer", id: event.id, answer, duration, agent: chat.agent, model: chat.model },
+    turns.length > 1
+      ? { type: "persist-turns", id: event.id, turns }
+      : { type: "persist-answer", id: event.id, answer, duration, agent: last?.agent, model: last?.model },
   ])
 }
 
@@ -209,7 +237,7 @@ export function btwChatView(
   const live = liveChat(state, sessionKey, id)
 
   if (live) {
-    const info = { question: live.question, created: live.created, agent: live.agent, model: live.model }
+    const info = { question: live.question, created: live.created, agent: live.agent, model: live.model, turns: live.turns }
 
     if (live.status === "running") return { ...info, phase: "running" }
 
@@ -222,13 +250,15 @@ export function btwChatView(
   const stored = saved.find((item) => item.id === id)
 
   if (!stored) return { phase: "missing" }
-  const info = { question: stored.question, created: stored.created, agent: stored.agent, model: stored.model }
-  const answer = stored.answer?.trim()
+  const turns = chatTurns(stored)
+  const last = turns.at(-1) ?? stored
+  const info = { question: stored.question, created: stored.created, agent: stored.agent, model: stored.model, turns }
+  const answer = last.answer?.trim()
 
-  if (answer) return { ...info, phase: "answered", answer, duration: stored.duration }
+  if (answer) return { ...info, phase: "answered", answer, duration: last.duration }
 
   // Builds before this machine stored a blank reply as the answer.
-  return { ...info, phase: "failed", failure: { reason: stored.answer === undefined ? "interrupted" : "empty" } }
+  return { ...info, phase: "failed", failure: { reason: last.answer === undefined ? "interrupted" : "empty" } }
 }
 
 function asked(state: ActiveState, event: Extract<BtwEvent, { type: "chat.asked" }>) {
@@ -241,6 +271,7 @@ function asked(state: ActiveState, event: Extract<BtwEvent, { type: "chat.asked"
   return next(
     put({ ...state, issued: attempt }, event.sessionKey, event.id, {
       ...info,
+      turns: [info],
       status: "running",
       attempt,
       started: event.created,
@@ -256,10 +287,20 @@ function asked(state: ActiveState, event: Extract<BtwEvent, { type: "chat.asked"
 // A stored chat this instance never asked (one restored after a reload) is retryable once the store has loaded.
 function retried(state: ActiveState, event: Extract<BtwEvent, { type: "chat.retried" }>) {
   const live = state.sessions.get(event.sessionKey)?.get(event.id)
-  const chat = live ?? (event.saved?.answer?.trim() ? undefined : event.saved)
+  const chat = live ?? event.saved
 
   if (!chat || (live && live.status !== "failed")) return next(state)
+  const previous = chatTurns(chat)
+  const last = previous.at(-1)
+
+  if (!last || (!live && last.answer?.trim())) return next(state)
   const attempt = state.issued + 1
+
+  const turns = previous.map((turn, index) =>
+    index === previous.length - 1
+      ? { ...turn, answer: undefined, agent: event.agent ?? turn.agent, model: event.model ?? turn.model }
+      : turn,
+  )
 
   return next(
     put({ ...state, issued: attempt }, event.sessionKey, event.id, {
@@ -268,11 +309,59 @@ function retried(state: ActiveState, event: Extract<BtwEvent, { type: "chat.retr
       started: event.now,
       question: chat.question,
       created: chat.created,
-      agent: event.agent ?? chat.agent,
-      model: event.model ?? chat.model,
+      agent: chat.agent,
+      model: chat.model,
+      turns,
     }),
-    [{ type: "generate", id: event.id, attempt, question: chat.question }],
+    [
+      turns.length > 1
+        ? { type: "generate", id: event.id, attempt, question: last.question, history: turns.slice(0, -1) }
+        : { type: "generate", id: event.id, attempt, question: last.question },
+    ],
   )
+}
+
+function followedUp(state: ActiveState, event: Extract<BtwEvent, { type: "chat.followed-up" }>) {
+  const question = event.question.trim()
+  const live = state.sessions.get(event.sessionKey)?.get(event.id)
+  const chat = live ?? event.saved
+
+  if (!question || !chat || (live && live.status !== "answered")) return next(state)
+  const previous = chatTurns(chat)
+
+  if (!previous.at(-1)?.answer?.trim()) return next(state)
+  const attempt = state.issued + 1
+  const turns = [...previous, { question, created: event.created, agent: event.agent, model: event.model }]
+
+  return next(
+    put({ ...state, issued: attempt }, event.sessionKey, event.id, {
+      question: chat.question,
+      created: chat.created,
+      agent: chat.agent,
+      model: chat.model,
+      turns,
+      status: "running",
+      attempt,
+      started: event.created,
+    }),
+    [
+      { type: "persist-turns", id: event.id, turns },
+      { type: "generate", id: event.id, attempt, question, history: previous },
+    ],
+  )
+}
+
+function chatTurns(chat: BtwTurn & { readonly turns?: readonly BtwTurn[] }): readonly BtwTurn[] {
+  if (chat.turns?.length) return chat.turns
+
+  return [{
+    question: chat.question,
+    answer: chat.answer,
+    created: chat.created,
+    agent: chat.agent,
+    model: chat.model,
+    duration: chat.duration,
+  }]
 }
 
 function removed(state: ActiveState, sessionKey: string, id: string) {

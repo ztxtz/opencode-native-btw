@@ -38,7 +38,7 @@ function succeeded(attempt: number, text: string, now = 1_450): BtwEvent {
   return { type: "generate.succeeded", sessionKey: "s1", id: "c1", attempt, text, now }
 }
 
-function retried(saved?: BtwSavedChat): BtwEvent {
+function retried(saved?: BtwSavedChat): Extract<BtwEvent, { type: "chat.retried" }> {
   return { type: "chat.retried", sessionKey: "s1", id: "c1", now: 2_000, saved }
 }
 
@@ -54,6 +54,7 @@ describe("bug replays", () => {
         created: 1_000,
         agent: "build",
         model,
+        turns: [{ question: "Why?", created: 1_000, agent: "build", model }],
         failure: { reason: "empty" },
       })
       expect(transitionBtw(play(createBtwState(), asked).state, succeeded(1, text)).effects).toEqual([
@@ -85,6 +86,7 @@ describe("bug replays", () => {
       created: undefined,
       agent: undefined,
       model: undefined,
+      turns: [{ question: "Why?", answer: "  ", created: undefined, agent: undefined, model: undefined, duration: undefined }],
       failure: { reason: "empty" },
     })
     expect(transitionBtw(createBtwState(), retried(stored)).effects).toEqual([
@@ -158,6 +160,159 @@ describe("bug replays", () => {
 
     expect(late.state).toBe(failed.state)
     expect(late.effects).toEqual([])
+  })
+})
+
+describe("side-thread exchanges", () => {
+  const first = { question: "Why?", answer: "Because.", created: 1_000, agent: "build", model, duration: 450 }
+
+  const followup: BtwEvent = {
+    type: "chat.followed-up",
+    sessionKey: "s1",
+    id: "c1",
+    question: "  How?  ",
+    created: 2_000,
+    agent: "plan",
+    model: { providerID: "openai", id: "gpt" },
+  }
+
+  const second = {
+    question: "How?",
+    created: 2_000,
+    agent: "plan",
+    model: { providerID: "openai", id: "gpt" },
+  }
+
+  test("a follow-up appends in place and generates from preceding answers without changing the root", () => {
+    const answered = play(createBtwState(), asked, succeeded(1, "Because.")).state
+    const following = transitionBtw(answered, followup)
+
+    expect(following.effects).toEqual([
+      { type: "persist-turns", id: "c1", turns: [first, second] },
+      { type: "generate", id: "c1", attempt: 2, question: "How?", history: [first] },
+    ])
+    expect(btwTabView(following.state, undefined, "s1", "c1")).toEqual({ status: "ready", question: "Why?" })
+    expect(btwChatView(following.state, undefined, "s1", "c1")).toMatchObject({
+      phase: "running",
+      question: "Why?",
+      created: 1_000,
+      agent: "build",
+      model,
+      turns: [first, second],
+    })
+
+    const completed = transitionBtw(following.state, succeeded(2, "  Like this.  ", 2_250))
+    const turns = [first, { ...second, answer: "Like this.", duration: 250 }]
+
+    expect(completed.effects).toEqual([
+      { type: "abort", attempt: 2 },
+      { type: "persist-turns", id: "c1", turns },
+    ])
+    expect(btwChatView(completed.state, undefined, "s1", "c1")).toMatchObject({
+      phase: "answered",
+      answer: "Like this.",
+      duration: 250,
+      turns,
+    })
+    const third = transitionBtw(completed.state, { ...followup, question: "Next?", created: 3_000 })
+
+    expect(third.effects[1]).toEqual({
+      type: "generate", id: "c1", attempt: 3, question: "Next?", history: turns,
+    })
+  })
+
+  test("follow-ups require a completed tail and do not duplicate concurrent submissions", () => {
+    const running = play(createBtwState(), asked).state
+    const answered = transitionBtw(running, succeeded(1, "Because.")).state
+    const following = transitionBtw(answered, followup).state
+    const failed = transitionBtw(following, succeeded(2, "")).state
+
+    const blocked = [createBtwState(), running, following, failed]
+
+    blocked.forEach((state) => {
+      expect(transitionBtw(state, followup)).toEqual({ state, effects: [] })
+    })
+    expect(transitionBtw(answered, { ...followup, question: " \n " })).toEqual({ state: answered, effects: [] })
+  })
+
+  test("legacy answered storage accepts a follow-up only after it has loaded", () => {
+    const saved = { id: "c1", ...first }
+    const state = createBtwState()
+
+    expect(transitionBtw(state, followup).effects).toEqual([])
+    expect(transitionBtw(state, { ...followup, saved }).effects).toEqual([
+      { type: "persist-turns", id: "c1", turns: [first, second] },
+      { type: "generate", id: "c1", attempt: 1, question: "How?", history: [first] },
+    ])
+    expect(btwChatView(state, [saved], "s1", "c1")).toMatchObject({ phase: "answered", turns: [first] })
+  })
+
+  test.each([undefined, "  "])("a restored unanswered tail (%j) retries only that question", (answer) => {
+    const saved: BtwSavedChat = { id: "c1", ...first, turns: [first, { ...second, answer }] }
+    const state = createBtwState()
+
+    expect(btwChatView(state, [saved], "s1", "c1")).toMatchObject({
+      phase: "failed",
+      question: "Why?",
+      failure: { reason: answer === undefined ? "interrupted" : "empty" },
+      turns: [first, { ...second, answer }],
+    })
+    expect(transitionBtw(state, { ...followup, saved }).effects).toEqual([])
+    const retry = transitionBtw(state, { ...retried(saved), agent: "review", model })
+
+    expect(retry.effects).toEqual([
+      { type: "generate", id: "c1", attempt: 1, question: "How?", history: [first] },
+    ])
+    expect(btwChatView(retry.state, undefined, "s1", "c1")).toMatchObject({
+      phase: "running",
+      agent: "build",
+      model,
+      turns: [first, { ...second, answer: undefined, agent: "review", model }],
+    })
+    const completed = transitionBtw(retry.state, succeeded(1, "Recovered.", 2_300))
+
+    expect(completed.effects[1]).toEqual({
+      type: "persist-turns",
+      id: "c1",
+      turns: [first, { ...second, agent: "review", model, answer: "Recovered.", duration: 300 }],
+    })
+  })
+
+  test("a restored completed thread uses its last answer, not the legacy root answer", () => {
+    const saved: BtwSavedChat = {
+      id: "c1", ...first, turns: [first, { ...second, answer: "Second.", duration: 100 }],
+    }
+
+    expect(btwChatView(createBtwState(), [saved], "s1", "c1")).toMatchObject({
+      phase: "answered", question: "Why?", agent: "build", answer: "Second.", duration: 100,
+    })
+    expect(transitionBtw(createBtwState(), retried(saved)).effects).toEqual([])
+  })
+
+  test("failed live follow-ups retain history, reject stale replies, and retry without appending", () => {
+    const failed = play(createBtwState(), asked, succeeded(1, "Because."), followup, {
+      type: "generate.failed", sessionKey: "s1", id: "c1", attempt: 2, message: "Offline",
+    }).state
+
+    const retry = transitionBtw(failed, retried())
+
+    expect(retry.effects).toEqual([
+      { type: "generate", id: "c1", attempt: 3, question: "How?", history: [first] },
+    ])
+    expect(transitionBtw(retry.state, succeeded(2, "Late")).state).toBe(retry.state)
+    expect(btwChatView(retry.state, undefined, "s1", "c1")).toMatchObject({ turns: [first, second] })
+  })
+
+  test("closing a follow-up aborts its attempt without touching another thread", () => {
+    const running = play(
+      createBtwState(), asked, succeeded(1, "Because."), followup, { ...asked, id: "c2" },
+    ).state
+
+    const closed = transitionBtw(running, { type: "chat.removed", sessionKey: "s1", id: "c1" })
+
+    expect(closed.effects).toEqual([{ type: "abort", attempt: 2 }, { type: "delete-chat", id: "c1" }])
+    expect(transitionBtw(closed.state, succeeded(2, "Late")).state).toBe(closed.state)
+    expect(btwChatView(closed.state, undefined, "s1", "c2")).toMatchObject({ phase: "running" })
   })
 })
 

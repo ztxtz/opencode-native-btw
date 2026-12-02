@@ -5,20 +5,16 @@ import { uuid } from "@opencode/util/uuid"
 import type { MountedSession, SetupContext } from "@opencode/plugin/gui"
 import type Btw from "./index"
 import { btwChatView, btwTabView, createBtwState, transitionBtw, type BtwEffect, type BtwEvent } from "./machine"
+import { btwPrompt } from "./prompt"
 
-const instructions = [
-  "The user is asking a quick side question about the conversation so far.",
-  "Answer directly and concisely in markdown from what you already know.",
-  "Do not call any tools and do not take any actions.",
-].join(" ")
-
-/** One-shot side questions per session, one tab each, stored until the tab closes. */
+/** Native side conversations per session, one thread per tab, stored until the tab closes. */
 export function createBtw(ctx: SetupContext<typeof Btw>) {
   const [state, setState] = createSignal(createBtwState())
   // Driver handles only: the machine decides which attempt runs, these end its request.
   const inFlight = new Map<number, AbortController>()
   // Tabs whose answer or failure arrived while they were open but not shown, by `${session key}\n${tab id}`.
   const [unread, setUnread] = createStore<Record<string, boolean | undefined>>({})
+  const [drafts, setDrafts] = createStore<Record<string, string | undefined>>({})
 
   const saved = (session: MountedSession) => {
     const store = ctx.stores.chats(session)
@@ -35,6 +31,8 @@ export function createBtw(ctx: SetupContext<typeof Btw>) {
       if (result.state !== previous) setState(result.state)
       result.effects.forEach((effect) => run(effect, session))
     })
+
+    return result.state !== previous
   }
 
   const run = (effect: BtwEffect, session: MountedSession | undefined) => {
@@ -89,6 +87,16 @@ export function createBtw(ctx: SetupContext<typeof Btw>) {
       return
     }
 
+    if (effect.type === "persist-turns") {
+      store.update((draft) => {
+        const chat = draft.chats.find((item) => item.id === effect.id)
+
+        if (chat) chat.turns = effect.turns.map((turn) => ({ ...turn }))
+      })
+
+      return
+    }
+
     if (effect.type === "delete-chat") {
       store.update((draft) => {
         draft.chats = draft.chats.filter((item) => item.id !== effect.id)
@@ -121,7 +129,7 @@ export function createBtw(ctx: SetupContext<typeof Btw>) {
 
     session.server.client.session
       .generate(
-        { sessionID: session.id, prompt: [instructions, effect.question].join("\n\n") },
+        { sessionID: session.id, prompt: btwPrompt(effect.question, effect.history) },
         { signal: AbortSignal.any([ctx.signal, controller.signal]) },
       )
       .then(
@@ -181,6 +189,21 @@ export function createBtw(ctx: SetupContext<typeof Btw>) {
 
   return {
     ask,
+    followup: (session: MountedSession, id: string, question: string) =>
+      dispatch(
+        {
+          type: "chat.followed-up",
+          sessionKey: session.key,
+          id,
+          question,
+          created: Date.now(),
+          saved: saved(session)?.find((item) => item.id === id),
+          ...selection(session),
+        },
+        session,
+      ),
+    draft: (session: MountedSession, id: string) => drafts[`${session.key}\n${id}`] ?? "",
+    setDraft: (session: MountedSession, id: string, text: string) => setDrafts(`${session.key}\n${id}`, text),
     tab: (session: MountedSession, id: string) => btwTabView(state(), saved(session), session.key, id),
     view: (session: MountedSession, id: string) => btwChatView(state(), saved(session), session.key, id),
     retry: (session: MountedSession, id: string) => {
@@ -202,6 +225,7 @@ export function createBtw(ctx: SetupContext<typeof Btw>) {
     /** Closing a tab forgets its question and answer. */
     remove: (session: MountedSession, id: string) => {
       setUnread(`${session.key}\n${id}`, undefined)
+      setDrafts(`${session.key}\n${id}`, undefined)
       dispatch({ type: "chat.removed", sessionKey: session.key, id }, session)
     },
     /** Ends the requests of sessions whose shell tab closed and forgets their chats. */
@@ -209,6 +233,9 @@ export function createBtw(ctx: SetupContext<typeof Btw>) {
       Object.keys(unread)
         .filter((key) => !keep.has(key.slice(0, key.lastIndexOf("\n"))))
         .forEach((key) => setUnread(key, undefined))
+      Object.keys(drafts)
+        .filter((key) => !keep.has(key.slice(0, key.lastIndexOf("\n"))))
+        .forEach((key) => setDrafts(key, undefined))
       dispatch({ type: "sessions.pruned", keep })
     },
   }

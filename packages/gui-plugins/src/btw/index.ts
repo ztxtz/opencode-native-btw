@@ -8,6 +8,15 @@ const ChatModel = Schema.Struct({
   variant: Schema.optional(Schema.String),
 })
 
+const Turn = Schema.Struct({
+  question: Schema.String,
+  answer: Schema.optional(Schema.String),
+  agent: Schema.optional(Schema.String),
+  model: Schema.optional(ChatModel),
+  created: Schema.optional(Schema.Number),
+  duration: Schema.optional(Schema.Number),
+})
+
 const Chats = Schema.Struct({
   chats: Schema.Array(
     Schema.Struct({
@@ -18,13 +27,14 @@ const Chats = Schema.Struct({
       model: Schema.optional(ChatModel),
       created: Schema.optional(Schema.Number),
       duration: Schema.optional(Schema.Number),
+      turns: Schema.optional(Schema.Array(Turn)),
     }),
   ),
 })
 
 export default Plugin.define({
   stores: {
-    // Each open /btw tab's chat (its question and answer), kept until its tab closes.
+    // Legacy question/answer fields remain readable; turns holds the full thread after its first follow-up.
     chats: Store.session(Chats, { chats: [] }),
   },
   i18n: { en },

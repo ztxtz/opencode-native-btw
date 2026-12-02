@@ -8,4 +8,9 @@ export default {
   "error.empty": "The model replied without any text.",
   retry: "Retry",
   copy: "Copy answer",
+  "followup.label": "Follow-up question",
+  "followup.placeholder": "Ask a follow-up…",
+  "followup.hint": "Enter to send, Shift+Enter for a new line",
+  "followup.retry": "Retry the last question before sending a follow-up.",
+  "followup.send": "Send",
 }

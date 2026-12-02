@@ -5,7 +5,7 @@ import { expectSessionTitle } from "../utils/waits"
 
 test.use({ viewport: { width: 1440, height: 900 } })
 
-test("keeps separate one-shot /btw answers and restores them after reload", async ({ page }, testInfo) => {
+test("keeps separate /btw threads and restores them after reload", async ({ page }, testInfo) => {
   const prompts: unknown[] = []
   const generations: { sessionID: string; prompt: string }[] = []
 
@@ -27,8 +27,8 @@ test("keeps separate one-shot /btw answers and restores them after reload", asyn
   await editor.fill("/btw first question")
   await editor.press("Enter")
   await expect(panel.getByText("First answer", { exact: true })).toBeVisible()
-  await expect(panel.getByRole("textbox")).toHaveCount(0)
-  await expect(panel.getByRole("button", { name: "Send", exact: true })).toHaveCount(0)
+  await expect(panel.getByRole("textbox", { name: "Follow-up question", exact: true })).toBeEditable()
+  await expect(panel.getByRole("button", { name: "Send", exact: true })).toBeDisabled()
   await panel.getByText("End of first answer", { exact: true }).scrollIntoViewIfNeeded()
   await expect(panel.getByText("End of first answer", { exact: true })).toBeInViewport()
   await editor.fill("/btw second question")
@@ -50,7 +50,7 @@ test("keeps separate one-shot /btw answers and restores them after reload", asyn
   await first.click()
   await expect(panel.getByText("First answer", { exact: true })).toBeVisible()
   await expect(panel.getByText("Second answer", { exact: true })).toHaveCount(0)
-  await expect(panel.getByRole("textbox")).toHaveCount(0)
+  await expect(panel.getByRole("textbox", { name: "Follow-up question", exact: true })).toBeEditable()
   await page.screenshot({ path: testInfo.outputPath("restored-answer.png") })
 
   // Closing a tab forgets its question; the other tab and its answer survive a reload.
@@ -64,6 +64,125 @@ test("keeps separate one-shot /btw answers and restores them after reload", asyn
   await expect(first).toHaveCount(0)
   expect(generations).toHaveLength(2)
   expect(prompts).toEqual([])
+})
+
+test("continues a native /btw thread with isolated drafts, retry and restored context", async ({ page }) => {
+  const held = Promise.withResolvers<void>()
+  const generations: { sessionID: string; prompt: string }[] = []
+  const prompts: unknown[] = []
+  const followup = "Explain the first answer\nwith an example"
+
+  const { editor } = await openSession(page, {
+    name: "BtwFollowups",
+    onPrompt: (input) => prompts.push(input),
+    generate: async (input) => {
+      generations.push(input)
+
+      if (generations.length === 1) return { text: "Original thread answer" }
+
+      if (generations.length === 2) return { text: "Independent thread answer" }
+
+      if (generations.length === 3) {
+        await held.promise
+
+        return { text: " \n " }
+      }
+
+      if (generations.length === 4) return { text: "Recovered follow-up answer" }
+
+      return { text: "Answer using restored context" }
+    },
+  })
+
+  const panel = page.locator('[data-slot="session-btw-panel"]')
+  const composer = panel.getByRole("textbox", { name: "Follow-up question", exact: true })
+  const send = panel.getByRole("button", { name: "Send", exact: true })
+  const first = page.getByRole("tab", { name: "original question", exact: true })
+  const second = page.getByRole("tab", { name: "independent question", exact: true })
+  const questions = panel.locator('[data-slot="user-message-text"]')
+
+  await editor.fill("/btw original question")
+  await editor.press("Enter")
+  await expect(panel.getByText("Original thread answer", { exact: true })).toBeVisible()
+  await composer.fill("First thread draft")
+  await editor.fill("/btw independent question")
+  await editor.press("Enter")
+  await expect(panel.getByText("Independent thread answer", { exact: true })).toBeVisible()
+  await expect(composer).toHaveValue("")
+  await composer.fill("Second thread draft")
+  await first.click()
+  await expect(composer).toHaveValue("First thread draft")
+  await expect(panel.getByText("Independent thread answer", { exact: true })).toHaveCount(0)
+
+  // Exercise the real textarea's key handler: composition must not submit, Shift+Enter inserts a newline.
+  await composer.fill("Explain the first answer")
+  await composer.dispatchEvent("keydown", { key: "Enter", code: "Enter", isComposing: true })
+  await composer.dispatchEvent("keydown", { key: "Enter", code: "Enter", keyCode: 229 })
+  await expect(composer).toBeEditable()
+  await expect(composer).toHaveValue("Explain the first answer")
+  expect(generations).toHaveLength(2)
+  await composer.press("Shift+Enter")
+  await composer.pressSequentially("with an example")
+  await expect(composer).toHaveValue(followup)
+  expect(generations).toHaveLength(2)
+  await composer.press("Enter")
+  await expect(panel.getByRole("status")).toContainText("Working")
+  await expect(panel.getByText("Original thread answer", { exact: true })).toBeVisible()
+  await expect(questions).toHaveText(["original question", followup])
+  await expect(composer).toBeDisabled()
+  await expect(send).toBeDisabled()
+  await expect(composer).toHaveValue("")
+  await expect(first).toHaveAttribute("data-selected", "")
+  expect(generations).toHaveLength(3)
+  expect(generations[2]?.sessionID).toBe(generations[0]?.sessionID)
+  expect(generations[2]?.prompt).toContain("User: original question\nAssistant: Original thread answer")
+  expect(generations[2]?.prompt).toContain(`Latest side question:\n${followup}`)
+  expect(generations[2]?.prompt).not.toContain("independent question")
+  expect(generations[2]?.prompt).not.toContain("Independent thread answer")
+  expect(generations[2]?.prompt).not.toContain("Second thread draft")
+
+  await second.click()
+  await expect(composer).toHaveValue("Second thread draft")
+  await expect(composer).toBeEditable()
+  await expect(panel.getByText("Independent thread answer", { exact: true })).toBeVisible()
+  await first.click()
+  await expect(panel.getByRole("status")).toContainText("Working")
+  held.resolve()
+  await expect(panel.getByText("The model replied without any text.", { exact: true })).toBeVisible()
+  await expect(panel.getByText("Original thread answer", { exact: true })).toBeVisible()
+  await expect(composer).toBeDisabled()
+  await panel.getByRole("button", { name: "Retry", exact: true }).click()
+  await expect(panel.getByText("Recovered follow-up answer", { exact: true })).toBeVisible()
+  await expect(panel.getByText("Original thread answer", { exact: true })).toBeVisible()
+  await expect(questions).toHaveText(["original question", followup])
+  await expect(composer).toBeEditable()
+  expect(generations).toHaveLength(4)
+  expect(generations[3]).toEqual(generations[2])
+  await expect(first).toHaveAttribute("data-selected", "")
+  await expect(second).toBeVisible()
+
+  await page.reload()
+  await expect(first).toHaveAttribute("data-selected", "")
+  await expect(questions).toHaveText(["original question", followup])
+  await expect(panel.getByText("Original thread answer", { exact: true })).toBeVisible()
+  await expect(panel.getByText("Recovered follow-up answer", { exact: true })).toBeVisible()
+  await expect(panel.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0)
+  expect(generations).toHaveLength(4)
+  await composer.fill("What follows from both answers?")
+  await send.click()
+  await expect(panel.getByText("Answer using restored context", { exact: true })).toBeVisible()
+  expect(generations).toHaveLength(5)
+  expect(generations[4]?.prompt).toContain(
+    `User: original question\nAssistant: Original thread answer\n\nUser: ${followup}\nAssistant: Recovered follow-up answer`,
+  )
+  expect(generations[4]?.prompt).toContain("Latest side question:\nWhat follows from both answers?")
+  expect(generations[4]?.prompt).not.toContain("independent question")
+  await expect(first).toHaveAttribute("data-selected", "")
+  await second.click()
+  await expect(questions).toHaveText(["independent question"])
+  await expect(panel.getByText("Independent thread answer", { exact: true })).toBeVisible()
+  expect(prompts).toEqual([])
+  await expect(editor).toHaveText("")
 })
 
 test("isolates concurrent side questions and makes interrupted and blank answers retryable", async ({ page }) => {
@@ -108,7 +227,7 @@ test("isolates concurrent side questions and makes interrupted and blank answers
 
   await page.reload()
   await expect(panel.getByText("Couldn’t answer that question", { exact: true })).toBeVisible()
-  await expect(panel.getByRole("status")).toHaveCount(0)
+  await expect(panel.getByRole("alert")).toContainText("Couldn’t answer that question")
   expect(attempts).toHaveLength(2)
   await panel.getByRole("button", { name: "Retry", exact: true }).click()
   await expect(panel.getByText("Retried answer", { exact: true })).toBeVisible()
@@ -121,14 +240,14 @@ test("isolates concurrent side questions and makes interrupted and blank answers
   await page.getByRole("tab", { name: "slow question", exact: true }).click()
   await expect(panel.getByText("Retried answer", { exact: true })).toBeVisible()
   await expect(panel.getByText("Abandoned answer", { exact: true })).toHaveCount(0)
-  await expect(panel.getByRole("textbox")).toHaveCount(0)
+  await expect(panel.getByRole("textbox", { name: "Follow-up question", exact: true })).toBeEditable()
 
   await editor.fill("/btw blank question")
   await editor.press("Enter")
   await expect(page.getByRole("tab", { name: "blank question", exact: true })).toHaveAttribute("data-selected", "")
   await expect(panel.getByText("Couldn’t answer that question", { exact: true })).toBeVisible()
   await expect(panel.getByText("The model replied without any text.", { exact: true })).toBeVisible()
-  await expect(panel.getByRole("status")).toHaveCount(0)
+  await expect(panel.getByRole("alert")).toContainText("Couldn’t answer that question")
   await panel.getByRole("button", { name: "Retry", exact: true }).click()
   await expect(panel.getByText("Recovered answer", { exact: true })).toBeVisible()
   await expect(panel.getByText("Couldn’t answer that question", { exact: true })).toHaveCount(0)
@@ -187,7 +306,7 @@ test("keeps many long-titled side tabs usable at a narrow desktop width", async 
   }
 
   await expect(page.getByRole("tab", { name: /^Side \d+:/ })).toHaveCount(12)
-  await expect(panel.getByRole("textbox")).toHaveCount(0)
+  await expect(panel.getByRole("textbox", { name: "Follow-up question", exact: true })).toBeEditable()
   await page.reload()
   await expect(page.getByRole("tab", { name: /^Side \d+:/ })).toHaveCount(12)
   await expect(panel.getByText("Saved overflow answer", { exact: true })).toBeVisible()
@@ -247,7 +366,7 @@ test("answers /btw in the side panel without admitting a prompt", async ({ page 
   await editor.fill("/btw how does the retry loop work?")
   await editor.press("Enter")
   await expect(panel).toBeVisible()
-  await expect(panel.getByRole("textbox")).toHaveCount(0)
+  await expect(panel.getByRole("textbox", { name: "Follow-up question", exact: true })).toBeDisabled()
   await expect(panel.getByRole("status")).toContainText("Working")
   await expect(page.getByRole("tab", { name: "how does the retry loop work?", exact: true })).toHaveAttribute(
     "data-selected",
