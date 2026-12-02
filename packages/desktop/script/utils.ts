@@ -2,6 +2,7 @@ import { chmod, copyFile, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { Option, Schema } from "effect"
+import { NativeArch } from "../../../script/native-arch"
 
 const CLI_VERSION = "dev"
 
@@ -19,7 +20,7 @@ export function resolveChannel(): Channel {
   return "dev"
 }
 
-export const CLI_BINARIES: Array<{ target: string; package: string; os: string; cpu: string }> = [
+export const CLI_BINARIES: Array<{ target: string; package: string; os: string; cpu: "x64" | "arm64" }> = [
   {
     target: "darwin-arm64",
     package: "@opencode/cli-darwin-arm64",
@@ -102,6 +103,27 @@ export async function copyBuiltCliToResources(root: string, dest = windowsify("r
   const cli = getCurrentCli()
   const directory = cli.package.replace("@opencode/", "")
   await copyCliToResources(join(root, directory), dest)
+}
+
+/** Reuse an installed, matching CLI without rebuilding or modifying its source application. */
+export async function copyLocalCliToResources(source: string, dest = windowsify("resources/opencode-cli")) {
+  const cli = getCurrentCli()
+
+  if (cli.os !== process.platform || cli.cpu !== process.arch)
+    throw new Error("A local CLI can only be reused for the host platform and architecture")
+
+  const version = (await Bun.file(versionFile(source)).text()).trim()
+  const expected: string = (await Bun.file(join(import.meta.dir, "../package.json")).json()).version
+
+  if (version !== expected)
+    throw new Error(`Local CLI version ${version || "(empty)"} does not match desktop source ${expected}`)
+
+  await NativeArch.verify(source, cli.cpu)
+  await copyFile(source, dest)
+
+  if (process.platform !== "win32") await chmod(dest, 0o755)
+
+  await Bun.write(versionFile(dest), version)
 }
 
 // The package directory is an npm package: its package.json version is the string the executable

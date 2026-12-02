@@ -6,14 +6,14 @@ const appNames: Record<Channel, string> = {
   local: "OpenCode Dev",
   dev: "OpenCode Dev",
   beta: "OpenCode Beta",
-  prod: "OpenCode",
+  prod: "OpenCode BTW",
 }
 
 const appIDs: Record<Channel, string> = {
   local: "ai.opencode.desktop.dev",
   dev: "ai.opencode.desktop.dev",
   beta: "ai.opencode.desktop.beta",
-  prod: "ai.opencode.desktop",
+  prod: "ai.opencode.desktop.btw",
 }
 
 // Unpackaged dev runs keep the dev profile directory (`appID`), but use a separate Windows
@@ -27,6 +27,9 @@ export function resolveIdentity(channel: Channel, packaged: boolean) {
     appName: packaged ? appNames[channel] : "OpenCode Dev",
     appID: packaged ? appIDs[channel] : "ai.opencode.desktop.dev",
     appUserModelID: packaged ? appIDs[channel] : LOCAL_APP_USER_MODEL_ID,
+    // The packaged fork is a guest of the user's shared service and URL handler.
+    manageService: !packaged || channel !== "prod",
+    registerProtocol: !packaged || channel !== "prod",
   }
 }
 

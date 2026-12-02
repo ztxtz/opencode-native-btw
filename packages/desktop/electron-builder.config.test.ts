@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test"
 import { statSync } from "node:fs"
-import { cp, mkdtemp, realpath, rm } from "node:fs/promises"
+import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
 import { createRequire } from "node:module"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Configuration } from "electron-builder"
 import { getConfig } from "./electron-builder.config"
-import { CLI_BINARIES, nodePtyPackage } from "./script/utils"
+import { CLI_BINARIES, copyLocalCliToResources, nodePtyPackage, versionFile } from "./script/utils"
 import { verifyPreviewBinding } from "./script/preview-binding"
 
 // Use electron-builder's matcher so the tests also cover its glob and directory traversal semantics.
@@ -16,7 +16,7 @@ const { FileMatcher } = createRequire(import.meta.resolve("electron-builder"))("
 const channels = [
   { channel: "dev", appId: "ai.opencode.desktop.dev", feed: "dev" },
   { channel: "beta", appId: "ai.opencode.desktop.beta", feed: "beta" },
-  { channel: "prod", appId: "ai.opencode.desktop", feed: "latest" },
+  { channel: "prod", appId: "ai.opencode.desktop.btw", feed: undefined },
 ] as const
 
 function load(channel: string, target?: string): Configuration {
@@ -51,12 +51,26 @@ function trimFilter(dir: string, config: Configuration) {
 test.each(channels)("channel identity for $channel", ({ channel, appId, feed }) => {
   const config = load(channel)
   expect(config.appId).toBe(appId)
-  // Every published channel updates from its own feed on the update service.
-  expect(config.publish).toEqual({
-    provider: "generic",
-    url: `https://opencode.ai/update/api/${feed}/desktop/opencode/`,
-    channel: "latest",
-  })
+  // The fork must never advertise an official update feed or claim its deep links.
+  expect(config.publish).toEqual(
+    feed === undefined
+      ? null
+      : {
+          provider: "generic",
+          url: `https://opencode.ai/update/api/${feed}/desktop/opencode/`,
+          channel: "latest",
+        },
+  )
+  expect(config.protocols).toEqual(
+    channel === "prod"
+      ? []
+      : { name: channel === "beta" ? "OpenCode Beta" : "OpenCode", schemes: ["opencode"] },
+  )
+
+  if (channel === "prod") expect(config.productName).toBe("OpenCode BTW")
+
+  if (channel === "prod") expect(config.mac?.extendInfo?.CFBundleURLTypes).toEqual([])
+
   expect(config.extraMetadata?.desktopName).toBe(`${appId}.desktop`)
   // The executable must never end in `.desktop`: libappimage resolves the
   // AppImage's desktop entry by globbing `*.desktop`, and an ELF matching
@@ -72,7 +86,7 @@ test.each(channels)("channel identity for $channel", ({ channel, appId, feed }) 
     expect(fpm).toContainEqual(expect.stringContaining(`/usr/share/metainfo/${appId}.metainfo.xml`))
     expect(
       fpm?.some((entry) => entry.endsWith("opencode-desktop.desktop=/usr/share/applications/opencode-desktop.desktop")),
-    ).toBe(channel === "prod")
+    ).toBe(false)
   }
 
   // Shared Electron binaries must not ship /usr/lib/.build-id links that collide with other Electron RPMs.
@@ -145,6 +159,48 @@ test("shared packaging defaults", async () => {
     { from: "resources/", to: "", filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"] },
   ])
 })
+
+test.each(["matching", "version-mismatch", "architecture-mismatch"] as const)(
+  "local CLI reuse: %s",
+  async (kind) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-cli-pack-"))
+    const previous = process.env.OPENCODE_TARGET
+    delete process.env.OPENCODE_TARGET
+
+    try {
+      const source = path.join(root, "source", "opencode-cli")
+      const dest = path.join(root, "dest", "opencode-cli")
+      await mkdir(path.dirname(dest), { recursive: true })
+      const version: string = (await Bun.file(path.join(import.meta.dirname, "package.json")).json()).version
+      const bytes = Buffer.alloc(8)
+      bytes.writeUInt32LE(0xfeedfacf)
+      bytes.writeUInt32LE(
+        (process.arch === "arm64") !== (kind === "architecture-mismatch") ? 0x0100000c : 0x01000007,
+        4,
+      )
+      await Bun.write(source, bytes)
+      await Bun.write(versionFile(source), kind === "version-mismatch" ? "0.0.0-incompatible" : version)
+
+      if (kind !== "matching") {
+        await expect(copyLocalCliToResources(source, dest)).rejects.toThrow(
+          kind === "version-mismatch" ? "does not match desktop source" : "must contain only",
+        )
+        expect(await Bun.file(dest).exists()).toBe(false)
+
+        return
+      }
+
+      await copyLocalCliToResources(source, dest)
+      expect(Buffer.from(await Bun.file(dest).arrayBuffer())).toEqual(bytes)
+      expect(await Bun.file(versionFile(dest)).text()).toBe(version)
+      expect(Buffer.from(await Bun.file(source).arrayBuffer())).toEqual(bytes)
+    } finally {
+      if (previous === undefined) delete process.env.OPENCODE_TARGET
+      else process.env.OPENCODE_TARGET = previous
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
 
 test("trims external dependencies without excluding runtime files", () => {
   const fileStats = statSync(import.meta.filename)

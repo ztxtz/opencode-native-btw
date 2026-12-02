@@ -14,3 +14,7 @@ export const APP_NAME = identity.appName
 export const APP_ID = identity.appID
 
 export const APP_USER_MODEL_ID = identity.appUserModelID
+
+export const MANAGE_SERVICE = identity.manageService
+
+export const REGISTER_PROTOCOL = identity.registerProtocol

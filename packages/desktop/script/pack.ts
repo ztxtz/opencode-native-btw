@@ -24,6 +24,13 @@ const app = process.env.OPENCODE_DESKTOP_APP
 
 const flags = [`--${os}`, `--${cli.cpu}`, "--publish", "never", "--config", "electron-builder.config.ts"]
 
+// electron-builder copies this distribution; it never packages in place.
+if (process.env.OPENCODE_DESKTOP_ELECTRON_DIST)
+  flags.push(`-c.electronDist=${process.env.OPENCODE_DESKTOP_ELECTRON_DIST}`)
+
+if (process.env.OPENCODE_DESKTOP_ELECTRON_NAME)
+  flags.push(`-c.electronBranding.productName=${process.env.OPENCODE_DESKTOP_ELECTRON_NAME}`)
+
 process.chdir(dir)
 
 await rm("dist", { recursive: true, force: true })
@@ -52,6 +59,9 @@ if (!app && os === "mac") {
 
   if (bundles.length !== 1) throw new Error(`Expected one .app bundle in ${parent}, found ${bundles.join(", ")}`)
   await writeUpdateConfig(path.join(parent, bundles[0], "Contents", "Resources"))
+  // Renaming a reused runtime changes helper plists; re-seal nested code as well as the main executable.
+  await $`codesign --force --deep --sign - --preserve-metadata=entitlements ${path.join(parent, bundles[0])}`
+  await $`codesign --verify --deep --strict ${path.join(parent, bundles[0])}`
   await $`tar -cf ${path.join(out, `opencode-desktop-mac-${cli.cpu}.app.tar`)} -C ${parent} ${bundles[0]}`
 }
 
@@ -65,7 +75,17 @@ if (!app && os === "win") {
 // electron-builder writes resources/app-update.yml only for dmg, zip and nsis targets, not for --dir builds.
 // electron-updater reads its feed from that file, so write the one those targets would.
 async function writeUpdateConfig(resources: string) {
+  if (resolveChannel() === "prod") {
+    // A missing feed disables the native updater, including checks from the app menu.
+    await rm(path.join(resources, "app-update.yml"), { force: true })
+
+    return
+  }
+
   const publish = getConfig().publish
+
+  if (!publish) return
+
   const name: string = (await Bun.file("package.json").json()).name
   await Bun.write(
     path.join(resources, "app-update.yml"),

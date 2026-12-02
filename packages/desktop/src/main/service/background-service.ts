@@ -2,7 +2,7 @@ import { app } from "electron"
 import type { Endpoint } from "@opencode/client/service"
 import { Context, Effect, FileSystem, Layer, Option, Path, Schema } from "effect"
 import { SidecarChanged } from "../../shared/ipc-rpc/events"
-import { CHANNEL } from "../constants"
+import { CHANNEL, MANAGE_SERVICE } from "../constants"
 import { emitIpcEvent } from "../ipc-events"
 import { ApplicationLifecycle } from "../lifecycle"
 import { endsApp } from "../lifecycle/machine"
@@ -49,7 +49,7 @@ export const layer = Layer.effect(
     // way: the next app adopts it, or replaces it when its version differs.
     const remove = yield* shutdown.add({
       stop: Effect.suspend(() =>
-        endsApp(lifecycle.state()) && !getKeepServiceRunning()
+        MANAGE_SERVICE && endsApp(lifecycle.state()) && !getKeepServiceRunning()
           ? machine.dispose.pipe(Effect.andThen(stop()), Effect.provide(context))
           : Effect.void,
       ),
@@ -95,7 +95,8 @@ const ensure = Effect.fn("BackgroundService.ensure")(function* (mode: Background
 
   const service = yield* Effect.tryPromise(() =>
     run().catch((error) => {
-      if (!shouldRetryEnsure(setup.version, error instanceof Error ? error.message : String(error))) throw error
+      if (!MANAGE_SERVICE || !shouldRetryEnsure(setup.version, error instanceof Error ? error.message : String(error)))
+        throw error
 
       return run(setup.cli.version)
     }),
@@ -121,7 +122,7 @@ const stop = Effect.fn("BackgroundService.stop")(function* () {
   const reuse = !app.isPackaged && process.env.OPENCODE_DESKTOP_REUSE_SERVER === "1"
 
   // A reused development server belongs to whoever started it.
-  if (reuse) return
+  if (!MANAGE_SERVICE || reuse) return
   const client = yield* Effect.promise(() => import("@opencode/client/service"))
   yield* Effect.logInfo("stopping v2 background service on quit")
   yield* Effect.tryPromise(() => client.Service.stop({ file: serviceFile(path, false), pty: "clear" })).pipe(
@@ -136,7 +137,10 @@ const prepare = Effect.fn("BackgroundService.prepare")(function* (mode: Backgrou
   const reuse = !app.isPackaged && process.env.OPENCODE_DESKTOP_REUSE_SERVER === "1"
   const isolated = !app.isPackaged && !reuse && process.env.OPENCODE_DESKTOP_ISOLATED_SERVER === "1"
   const cli = yield* desktopCli.resolve
-  const version = reuse ? undefined : serviceVersion({ channel: CHANNEL, isolated, mode, version: cli.version })
+
+  // Never replace an already-running service just because the fork bundles an older CLI.
+  const version =
+    !MANAGE_SERVICE || reuse ? undefined : serviceVersion({ channel: CHANNEL, isolated, mode, version: cli.version })
 
   if (isolated) process.env.XDG_STATE_HOME = app.getPath("userData")
   const client = yield* Effect.promise(() => import("@opencode/client/service"))

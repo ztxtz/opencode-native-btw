@@ -19,9 +19,9 @@ test.each([
   {
     channel: "prod",
     packaged: true,
-    appName: "OpenCode",
-    appID: "ai.opencode.desktop",
-    appUserModelID: "ai.opencode.desktop",
+    appName: "OpenCode BTW",
+    appID: "ai.opencode.desktop.btw",
+    appUserModelID: "ai.opencode.desktop.btw",
   },
   {
     channel: "local",
@@ -40,7 +40,13 @@ test.each([
 ] as const)(
   "identity for $channel (packaged=$packaged) isolates unpackaged AUMID from installed channels",
   ({ channel, packaged, appName, appID, appUserModelID }) => {
-    expect(resolveIdentity(channel, packaged)).toEqual({ appName, appID, appUserModelID })
+    expect(resolveIdentity(channel, packaged)).toEqual({
+      appName,
+      appID,
+      appUserModelID,
+      manageService: !packaged || channel !== "prod",
+      registerProtocol: !packaged || channel !== "prod",
+    })
   },
 )
 

@@ -2,7 +2,13 @@
 import { $ } from "bun"
 import { exists } from "node:fs/promises"
 import path from "node:path"
-import { copyBuiltCliToResources, downloadCliToResources, getCurrentCli, resolveChannel } from "./utils"
+import {
+  copyBuiltCliToResources,
+  copyLocalCliToResources,
+  downloadCliToResources,
+  getCurrentCli,
+  resolveChannel,
+} from "./utils"
 import { verifyBundles } from "./verify-bundles"
 
 // Prepares resources/ (icons, metainfo, the bundled CLI) for OPENCODE_CHANNEL and builds the app into out/.
@@ -22,12 +28,16 @@ await $`bun ./script/copy-metainfo.ts ${channel}`
 
 const built = await exists(path.join(cli, getCurrentCli().package.replace("@opencode/", "")))
 
-if (channel === "prod" && !built)
-  throw new Error(`Production desktop builds bundle the CLI from ${cli}; build it first`)
+const local = process.env.OPENCODE_DESKTOP_CLI_SOURCE
 
-if (built) await copyBuiltCliToResources(cli)
+if (channel === "prod" && !built && !local)
+  throw new Error(`Build the CLI in ${cli} first, or set OPENCODE_DESKTOP_CLI_SOURCE to a compatible installed CLI`)
 
-if (!built) await downloadCliToResources(channel === "beta" ? "beta" : undefined)
+if (local) await copyLocalCliToResources(path.resolve(local))
+
+if (!local && built) await copyBuiltCliToResources(cli)
+
+if (!local && !built) await downloadCliToResources(channel === "beta" ? "beta" : undefined)
 
 await $`bunx electron-vite build`
 

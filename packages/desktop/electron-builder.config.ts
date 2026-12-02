@@ -1,6 +1,8 @@
-import { copyFile, readdir, stat } from "node:fs/promises"
+import { execFile } from "node:child_process"
+import { copyFile, readdir, rm, stat } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
 
 import { Arch, type Configuration } from "electron-builder"
 import { NativeArch } from "../../script/native-arch"
@@ -10,12 +12,7 @@ import { previewBinding, verifyPreviewBinding } from "./script/preview-binding"
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url))
 
-// The Electron 42 packaging update briefly installed Linux launchers/icons under
-// "opencode-desktop". Keep that hidden desktop entry around so existing GNOME/KDE
-// pins still resolve after the canonical app id changes back to ai.opencode.desktop.
-const legacyDesktopEntry = path.join(packageDir, "resources", "linux", "opencode-desktop.desktop")
-
-const legacyDesktopEntryFpm = `${legacyDesktopEntry}=/usr/share/applications/opencode-desktop.desktop`
+const execFileAsync = promisify(execFile)
 
 // rpmbuild adds /usr/lib/.build-id links for every ELF file. The bundled Electron
 // binaries are byte-identical across apps on the same Electron version, so those
@@ -44,7 +41,7 @@ function resolveChannel() {
 const APP_IDS = {
   dev: "ai.opencode.desktop.dev",
   beta: "ai.opencode.desktop.beta",
-  prod: "ai.opencode.desktop",
+  prod: "ai.opencode.desktop.btw",
 } as const
 
 // libappimage (used by AppImageLauncher) resolves the .desktop entry inside an
@@ -137,6 +134,19 @@ const getBase = (appId: string): Configuration => {
 
       if (arch !== target.cpu) throw new Error(`Packaging ${arch} Electron with the ${target.target} CLI`)
       const resources = context.packager.getResourcesDir(context.appOutDir)
+
+      // Remove inherited feeds before signing when a branded Electron distribution is reused.
+      if (resolveChannel() === "prod") await rm(path.join(resources, "app-update.yml"), { force: true })
+
+      if (resolveChannel() === "prod" && context.electronPlatformName === "darwin") {
+        const plist = path.join(resources, "../Info.plist")
+        const info = await execFileAsync("plutil", ["-convert", "json", "-o", "-", plist])
+        const contents: { CFBundleURLTypes?: unknown } = JSON.parse(info.stdout)
+
+        if (contents.CFBundleURLTypes !== undefined)
+          await execFileAsync("plutil", ["-remove", "CFBundleURLTypes", plist])
+      }
+
       await verifyPreviewBinding(resources, context.electronPlatformName, arch)
       const cli = path.join(resources, context.electronPlatformName === "win32" ? "opencode-cli.exe" : "opencode-cli")
 
@@ -279,20 +289,22 @@ export function getConfig() {
       return {
         ...base,
         appId,
-        productName: "OpenCode",
-        protocols: { name: "OpenCode", schemes: ["opencode"] },
+        productName: "OpenCode BTW",
+        protocols: [],
         // An Icon Composer package compiles to Assets.car, which macOS 26 and later draw the app icon from
         // (Dock, Finder, system dialogs and the system icon styles). Older macOS keeps using the ICNS.
-        mac: { ...base.mac, icon: "resources/icons/icon.icon" },
+        mac: {
+          ...base.mac,
+          icon: "resources/icons/icon.icon",
+          // Also clear inherited schemes when packaging with an existing Electron distribution.
+          extendInfo: { ...base.mac?.extendInfo, CFBundleURLTypes: [] },
+        },
         // The DMG volume icon would otherwise use the same actool-generated ICNS.
         dmg: { icon: "resources/icons/icon.icns" },
-        publish: {
-          provider: "generic",
-          url: "https://opencode.ai/update/api/latest/desktop/opencode/",
-          channel: "latest",
-        },
-        deb: { fpm: [metainfoFpm(appId), legacyDesktopEntryFpm] },
-        rpm: { packageName: "opencode", fpm: [rpmNoBuildIdLinksFpm, metainfoFpm(appId), legacyDesktopEntryFpm] },
+        // No release feed: the official updater must never replace this fork.
+        publish: null,
+        deb: { fpm: [metainfoFpm(appId)] },
+        rpm: { packageName: "opencode-btw", fpm: [rpmNoBuildIdLinksFpm, metainfoFpm(appId)] },
       }
     }
   }
