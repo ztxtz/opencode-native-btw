@@ -161,9 +161,18 @@ export interface MockServerConfig {
   sessionStatus?: Resolvable<Record<string, { type: string }>>
   inbox?: unknown[] | (() => unknown[])
   onPrompt?: (input: { sessionID: string; body: Schema.JsonObject }) => void
+  onSynthetic?: (input: { sessionID: string; body: Schema.JsonObject }) => void
+  // Defaults to all messages; override when the active context starts after a compaction.
+  sessionContext?: (sessionID: string) => SessionMessageInfo[]
+  // Records which Session the composer stops; `sessionStatus` supplies the interruption result.
+  onInterrupt?: (input: { sessionID: string }) => void
+  // Records scoped composer selection changes; scenarios publish the resulting Session events through `push`.
+  onSwitchAgent?: (input: { sessionID: string; body: Schema.JsonObject }) => void
+  onSwitchModel?: (input: { sessionID: string; body: Schema.JsonObject }) => void
+  onSessionUpdate?: (input: { sessionID: string; body: Schema.JsonObject }) => void
   onCompact?: (input: { sessionID: string; body: Schema.JsonObject }) => void
-  // POST /api/session/:id/fork creates `<id>_fork` in the same directory. The hook may hold the request, or return an
-  // answer to replace the response.
+  // POST /api/session/:id/fork creates `<id>_fork`, then `<id>_fork_2`, etc. in the same directory.
+  // The hook may hold the request, or return an answer to replace the response.
   onFork?: (input: { sessionID: string; body: Schema.JsonObject }) => void | MockAnswer | Promise<void | MockAnswer>
   generate?: (input: { sessionID: string; prompt: string }) => { text: string } | Promise<{ text: string }>
   onInboxChange?: (input: { sessionID: string; inboxID: string; action: "cancel" | "steer" | "queue" }) => void
@@ -798,14 +807,21 @@ function mockHandlers(
           if (answer) return HttpServerResponse.jsonUnsafe(answer.body, { status: answer.status })
 
           const parent = config.sessions.find((item) => item.id === ctx.params.sessionID)
-          const id = `${ctx.params.sessionID}_fork`
+          const suffix = config.sessions.filter((item) => item.id.startsWith(`${ctx.params.sessionID}_fork`)).length
+          const id = `${ctx.params.sessionID}_fork${suffix ? `_${suffix + 1}` : ""}`
 
           const forked = currentSession(
-            { ...parent, id, title: `${parent?.title ?? ctx.params.sessionID} (fork)` },
+            {
+              ...parent,
+              id,
+              parentID: undefined,
+              title: `${parent?.title ?? ctx.params.sessionID} (fork)`,
+              time: { created: Date.now(), updated: Date.now() },
+            },
             config.directory,
           )
 
-          if (!config.sessions.some((item) => item.id === id)) config.sessions.push(forked)
+          config.sessions.push(forked)
 
           return HttpServerResponse.jsonUnsafe({ data: forked })
         }),
@@ -931,7 +947,7 @@ function mockHandlers(
 
             return {
               location: location(config, directory),
-              data: Predicate.isFunction(config.commands) ? config.commands(directory) : config.commands ?? [],
+              data: Predicate.isFunction(config.commands) ? config.commands(directory) : (config.commands ?? []),
             }
           }),
         skill: () => Effect.sync(() => ({ location: location(config), data: resolve(config.skills ?? []) })),
@@ -990,8 +1006,15 @@ function mockHandlers(
             const list = config.automations ?? []
             const index = list.findIndex((item) => item.id === ctx.params.automationID)
 
-            if (index === -1) return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
-            const updated: AutomationInfo = { ...list[index]!, status: "paused", time: { ...list[index]!.time, updated: Date.now() } }
+            if (index === -1)
+              return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
+
+            const updated: AutomationInfo = {
+              ...list[index]!,
+              status: "paused",
+              time: { ...list[index]!.time, updated: Date.now() },
+            }
+
             list[index] = updated
 
             return Effect.succeed({ data: updated })
@@ -1001,8 +1024,15 @@ function mockHandlers(
             const list = config.automations ?? []
             const index = list.findIndex((item) => item.id === ctx.params.automationID)
 
-            if (index === -1) return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
-            const updated: AutomationInfo = { ...list[index]!, status: "active", time: { ...list[index]!.time, updated: Date.now() } }
+            if (index === -1)
+              return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
+
+            const updated: AutomationInfo = {
+              ...list[index]!,
+              status: "active",
+              time: { ...list[index]!.time, updated: Date.now() },
+            }
+
             list[index] = updated
 
             return Effect.succeed({ data: updated })
@@ -1012,7 +1042,8 @@ function mockHandlers(
             const list = config.automations ?? []
             const index = list.findIndex((item) => item.id === ctx.params.automationID)
 
-            if (index === -1) return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
+            if (index === -1)
+              return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
             list.splice(index, 1)
 
             return noContent
@@ -1389,6 +1420,32 @@ function mockHandlers(
               },
             }
           }),
+        sessionSynthetic: (ctx) =>
+          Effect.sync(() => {
+            const body = Option.getOrElse(decodeJsonObject(ctx.payload), (): Schema.JsonObject => ({}))
+            config.onSynthetic?.({ sessionID: ctx.params.sessionID, body })
+
+            return {
+              data: {
+                id: Predicate.isString(body.id) ? body.id : `msg_synthetic_${Date.now()}`,
+                sessionID: ctx.params.sessionID,
+                time: { created: Date.now() },
+                type: "synthetic",
+                payload: {
+                  text: Predicate.isString(body.text) ? body.text : "",
+                  description: body.description,
+                  metadata: body.metadata,
+                },
+                delivery: body.delivery ?? "steer",
+              },
+            }
+          }),
+        sessionContext: (ctx) =>
+          Effect.sync(() => ({
+            data:
+              config.sessionContext?.(ctx.params.sessionID) ??
+              config.pageMessages(ctx.params.sessionID, Number.MAX_SAFE_INTEGER).items,
+          })),
         // Like the server, a compaction is admitted as a steered inbox item under the proposed ID.
         sessionCompact: (ctx) =>
           Effect.sync(() => {
@@ -1424,8 +1481,20 @@ function mockHandlers(
               action: ctx.payload.delivery,
             }),
           ).pipe(Effect.andThen(noContent)),
-        sessionSwitchAgent: () => noContent,
-        sessionSwitchModel: () => noContent,
+        sessionSwitchAgent: (ctx) =>
+          Effect.sync(() =>
+            config.onSwitchAgent?.({
+              sessionID: ctx.params.sessionID,
+              body: Option.getOrElse(decodeJsonObject(ctx.payload), () => ({})),
+            }),
+          ).pipe(Effect.andThen(noContent)),
+        sessionSwitchModel: (ctx) =>
+          Effect.sync(() =>
+            config.onSwitchModel?.({
+              sessionID: ctx.params.sessionID,
+              body: Option.getOrElse(decodeJsonObject(ctx.payload), () => ({})),
+            }),
+          ).pipe(Effect.andThen(noContent)),
         // Only the session's own list; location requests (`permissions`) come from `/api/permission/request`.
         sessionPermission: (ctx) =>
           Effect.sync(() => ({
@@ -1468,6 +1537,11 @@ function mockHandlers(
         },
         sessionRename: (ctx) =>
           Effect.sync(() => {
+            config.onSessionUpdate?.({
+              sessionID: ctx.params.sessionID,
+              body: Option.getOrElse(decodeJsonObject(ctx.payload), () => ({})),
+            })
+
             const update = Option.getOrUndefined(decodeSessionUpdate(ctx.payload))
 
             const session = config.sessions.find((item) => item.id === ctx.params.sessionID)
@@ -1475,6 +1549,8 @@ function mockHandlers(
             if (!session || !update) return
 
             if (update.title !== undefined) session.title = update.title
+
+            if (update.metadata !== undefined) session.metadata = update.metadata
 
             if (update.archived !== undefined) {
               const archived = update.archived ? Date.now() : undefined
@@ -1504,8 +1580,10 @@ function mockHandlers(
         },
         // Like the server: an idle session has nothing running to interrupt.
         sessionInterrupt: (ctx) =>
-          Effect.succeed({
-            interrupted: resolve(config.sessionStatus ?? {})[ctx.params.sessionID]?.type === "running",
+          Effect.sync(() => {
+            config.onInterrupt?.({ sessionID: ctx.params.sessionID })
+
+            return { interrupted: resolve(config.sessionStatus ?? {})[ctx.params.sessionID]?.type === "running" }
           }),
         // The mock runs no agent loop, so every session is already idle.
         sessionWait: () => noContent,
@@ -1678,6 +1756,7 @@ export function currentSession(session: MockSession, fallbackDirectory?: string)
     projectID: session.projectID ?? "project",
     agent: session.agent ?? "build",
     model: session.model,
+    metadata: session.metadata,
     cost: session.cost ?? 0,
     tokens: session.tokens ?? { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
     ...decodeSessionOutcome(session),
@@ -1716,7 +1795,11 @@ const decodeSessionCreate = Schema.decodeUnknownOption(
 )
 
 const decodeSessionUpdate = Schema.decodeUnknownOption(
-  Schema.Struct({ title: Schema.optionalKey(Schema.String), archived: Schema.optionalKey(Schema.Boolean) }),
+  Schema.Struct({
+    title: Schema.optionalKey(Schema.String),
+    archived: Schema.optionalKey(Schema.Boolean),
+    metadata: Schema.optionalKey(Schema.Record(Schema.String, Schema.Json)),
+  }),
 )
 
 const decodeRevertStage = Schema.decodeUnknownOption(Schema.Struct({ messageID: Schema.String }))

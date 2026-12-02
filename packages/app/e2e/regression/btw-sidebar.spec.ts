@@ -1,458 +1,434 @@
 import { expect, test } from "@playwright/test"
-import { sessionHref } from "../utils/app"
+import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
+import type { Schema } from "effect"
+import { base64Encode } from "@opencode/util/encode"
+import { pageMessagesFrom, provider, sessionHref, workspaceKey } from "../utils/app"
 import { openSession } from "../utils/workspace"
-import { expectSessionTitle } from "../utils/waits"
+import {
+  assistantMessage,
+  inboxDelivered,
+  inboxEnqueued,
+  messageUpdated,
+  partUpdated,
+  status,
+  stepStarted,
+  toolPart,
+  userMessage,
+  userText,
+  validateTimelineEvent,
+} from "../utils/timeline"
 
 test.use({ viewport: { width: 1440, height: 900 } })
 
-test("keeps separate /btw threads and restores them after reload", async ({ page }, testInfo) => {
-  const prompts: unknown[] = []
-  const generations: { sessionID: string; prompt: string }[] = []
+test("native /btw uses the real composer and an independent tool session, never the parent", async ({ page }) => {
+  const parentID = "ses_btw_native"
+  const forkID = `${parentID}_fork`
+  const prompts: { sessionID: string; body: Schema.JsonObject }[] = []
+  const interrupts: string[] = []
+  const switches: { sessionID: string; body: Schema.JsonObject }[] = []
+  const replies: { sessionID: string; permissionID: string; body: unknown }[] = []
 
-  const { editor } = await openSession(page, {
-    name: "BtwQuestions",
+  const histories = new Map<string, SessionMessageInfo[]>([
+    [parentID, [userMessage([userText("Parent history stays in the main timeline")])]],
+    [forkID, [userMessage([userText("Parent history stays in the main timeline")])]],
+  ])
+
+  const running: Record<string, { type: string }> = {}
+  const permissions: Record<string, unknown[]> = {}
+
+  const workspace = await openSession(page, {
+    name: "BtwNative",
+    sessions: [{ id: parentID, title: "Native parent", agent: "build", model: { providerID: "opencode", id: "test" } }],
+    provider: provider({ id: "test", name: "Test" }, { id: "other", name: "Other model" }),
+    pageMessages: pageMessagesFrom(Object.fromEntries(histories)),
+    sessionStatus: running,
+    sessionPermissions: permissions,
     onPrompt: (input) => prompts.push(input),
-    generate: (input) => {
-      generations.push(input)
-
-      return {
-        text: input.prompt.includes("second question")
-          ? "Second answer"
-          : `First answer\n\n${"A detailed explanation of the first question.\n\n".repeat(100)}End of first answer`,
-      }
-    },
+    onInterrupt: (input) => interrupts.push(input.sessionID),
+    onSwitchModel: (input) => switches.push(input),
+    onPermissionReply: (input) => replies.push(input),
   })
 
   const panel = page.locator('[data-slot="session-btw-panel"]')
-  await editor.fill("/btw first question")
-  await editor.press("Enter")
-  await expect(panel.getByText("First answer", { exact: true })).toBeVisible()
-  await expect(panel.getByRole("textbox", { name: "Follow-up question", exact: true })).toBeEditable()
-  await expect(panel.getByRole("button", { name: "Send", exact: true })).toBeDisabled()
-  await panel.getByText("End of first answer", { exact: true }).scrollIntoViewIfNeeded()
-  await expect(panel.getByText("End of first answer", { exact: true })).toBeInViewport()
-  await editor.fill("/btw second question")
-  await editor.press("Enter")
-  await expect(panel.getByText("Second answer", { exact: true })).toBeVisible()
+
+  const mainPrompt = page
+    .getByRole("textbox", { name: "Prompt", exact: true })
+    .and(page.locator(':not([data-slot="session-btw-panel"] *)'))
+
+  const mainComposer = page
+    .locator('[data-component="composer"]')
+    .and(page.locator(':not([data-slot="session-btw-panel"] *)'))
+
+  await mainPrompt.fill("/btw")
+  await page.locator('[data-suggestion-id="btw.ask"]').click()
+  await mainPrompt.press("Enter")
+  await expect(page.getByText("Add a question after /btw", { exact: true })).toBeVisible()
+  expect(prompts).toEqual([])
+  await mainPrompt.fill("/btw inspect the repository")
+  await mainPrompt.press("Enter")
+
+  const sidePrompt = panel.getByRole("textbox", { name: "Prompt", exact: true })
+  const sideComposer = panel.locator('[data-component="composer"]')
+  await expect(sidePrompt).toBeEditable()
+  await expect.poll(() => prompts.map((input) => input.sessionID)).toEqual([forkID])
+  expect(prompts[0]?.body.text).toBe("inspect the repository")
+  await expect(page).toHaveURL(new RegExp(`${sessionHref(parentID)}$`))
+  const fork = workspace.sessions.find((item) => item.id === forkID)
+  expect(fork).toMatchObject({ metadata: { hidden: true, embedded: true, sourceSessionID: parentID } })
+  expect(fork).toMatchObject({ parentID: undefined, time: { archived: expect.any(Number) } })
+  await expect(panel.getByText("Parent history stays in the main timeline", { exact: true })).toHaveCount(0)
+  await expect(mainComposer.getByRole("button", { name: "Test Free", exact: true })).toBeVisible()
+  await expect(sideComposer.getByRole("button", { name: "Test Free", exact: true })).toBeVisible()
+  await expect(sideComposer.getByRole("button", { name: "Send", exact: true })).toBeVisible()
+
+  await mainPrompt.fill("/model")
+  await expect(page.locator('[data-suggestion-id="model.choose"]')).toHaveCount(1)
+  await expect(page.locator('[data-suggestion-id="model.choose"]')).toHaveAttribute("data-active", "")
+  await mainPrompt.press("Escape")
+  await mainPrompt.fill("Unsent parent draft")
+  await sidePrompt.fill("Unsent side draft")
+  await sideComposer.getByRole("button", { name: "Test Free", exact: true }).click()
+  const picker = page.getByRole("dialog", { name: "Select model", exact: true })
+  await picker.getByRole("button", { name: "Other model Free", exact: true }).click()
+  await expect(sideComposer.getByRole("button", { name: /Other model/ })).toBeVisible()
+  await expect(mainComposer.getByRole("button", { name: "Test Free", exact: true })).toBeVisible()
+  await expect(mainPrompt).toHaveText("Unsent parent draft")
+  expect(switches.every((input) => input.sessionID === forkID)).toBe(true)
+
+  const initial = prompts[0]!
+  const initialID = String(initial.body.id)
+
+  const tool = toolPart(
+    "tool_btw_read",
+    "shell",
+    "completed",
+    { command: "git status" },
+    {
+      output: "SIDE TOOL OUTPUT: clean working tree",
+      title: "git status",
+    },
+  )
+
+  const toolEvents = partUpdated({ ...tool, messageID: "msg_btw_tool" })
+  const response = assistantMessage([tool], { id: "msg_btw_tool", parentID: initialID, created: Date.now() + 1 })
+
+  histories
+    .get(forkID)!
+    .push(userMessage([userText("inspect the repository")], { id: initialID, created: Date.now() }), response)
+  running[parentID] = { type: "running" }
+  running[forkID] = { type: "running" }
+  await workspace.push([status("busy", 1, parentID)])
+  await stream(workspace, forkID, [
+    inboxEnqueued({
+      sessionID: forkID,
+      inboxID: initialID,
+      item: { type: "user", payload: { text: "inspect the repository" }, delivery: "steer" },
+    }),
+    inboxDelivered({ sessionID: forkID, inboxID: initialID }),
+    stepStarted(response),
+    ...toolEvents,
+    messageUpdated(response),
+    status("idle", 1, forkID),
+  ])
+  await panel.getByRole("button", { name: "Used 1 Shell", exact: true }).click()
+  await panel.getByRole("button", { name: "Shell git status", exact: true }).click()
+  await expect(panel.getByText("SIDE TOOL OUTPUT: clean working tree", { exact: false })).toBeVisible()
+  await expect(
+    page
+      .getByText("SIDE TOOL OUTPUT: clean working tree", { exact: false })
+      .and(page.locator(':not([data-slot="session-btw-panel"] *)')),
+  ).toHaveCount(0)
+
+  permissions[forkID] = [
+    {
+      id: "perm_btw",
+      sessionID: forkID,
+      permission: "shell",
+      patterns: ["git diff"],
+      metadata: {},
+      always: [],
+    },
+  ]
+  await workspace.push([
+    {
+      id: "evt_btw_permission",
+      created: Date.now(),
+      type: "permission.asked",
+      location: { directory: workspace.directory },
+      data: { id: "perm_btw", sessionID: forkID, action: "shell", resources: ["git diff"], save: [], metadata: {} },
+    },
+  ])
+  const dock = panel.locator('[data-component="dock-prompt"][data-kind="permission"]')
+  await expect(dock).toBeVisible()
+  await expect(page.locator('[data-component="dock-prompt"][data-kind="permission"]')).toHaveCount(1)
+  await expect(mainPrompt).toHaveText("Unsent parent draft")
+  await dock.getByRole("button", { name: "Allow once", exact: true }).click()
+  await expect(dock).toHaveCount(0)
+  expect(replies).toEqual([{ sessionID: forkID, permissionID: "perm_btw", body: { decision: "once" } }])
+
+  await sidePrompt.fill("")
+  await mainPrompt.fill("")
+  await workspace.push([status("busy", 1, forkID)])
+  await expect(sideComposer.getByRole("button", { name: "Stop", exact: true })).toBeVisible()
+  await expect(mainComposer.getByRole("button", { name: "Stop", exact: true })).toBeVisible()
+  await sideComposer.getByRole("button", { name: "Stop", exact: true }).click()
+  await expect.poll(() => interrupts).toEqual([forkID])
+  await expect(mainComposer.getByRole("button", { name: "Stop", exact: true })).toBeVisible()
+  expect(prompts.filter((input) => input.sessionID === parentID)).toEqual([])
+  await page.getByRole("banner").getByRole("button", { name: "Search sessions", exact: true }).click()
+  const search = page.getByRole("dialog")
+
+  const archived = page.waitForResponse((response) => {
+    const url = new URL(response.url())
+
+    return (
+      url.pathname === "/api/session" &&
+      url.searchParams.get("archived") === "true" &&
+      url.searchParams.get("search") === "Native parent"
+    )
+  })
+
+  await search.getByRole("combobox").fill("Native parent")
+  await archived
+  await expect(search.getByRole("option")).toHaveCount(1)
+  await expect(search.getByRole("option", { name: /Native parent/ })).toBeVisible()
+})
+
+test("keeps native /btw threads, drafts and follow-ups independent and restores their histories", async ({ page }) => {
+  const parentID = "ses_btw_threads"
+  const firstID = `${parentID}_fork`
+  const secondID = `${parentID}_fork_2`
+  const prompts: { sessionID: string; body: Schema.JsonObject }[] = []
+  const running: Record<string, { type: string }> = {}
+  const permissions: Record<string, unknown[]> = {}
+  const interrupts: string[] = []
+
+  const histories = new Map<string, SessionMessageInfo[]>([
+    [parentID, [userMessage([userText("Parent transcript")])]],
+    [firstID, []],
+    [secondID, []],
+  ])
+
+  const workspace = await openSession(page, {
+    name: "BtwThreads",
+    sessions: [{ id: parentID, title: "Side threads" }],
+    pageMessages: pageMessagesFrom(Object.fromEntries(histories)),
+    onPrompt: (input) => prompts.push(input),
+    sessionStatus: running,
+    sessionPermissions: permissions,
+    onPermissionReply: () => undefined,
+    onInterrupt: (input) => interrupts.push(input.sessionID),
+  })
+
+  const panel = page.locator('[data-slot="session-btw-panel"]')
+
+  const main = page
+    .getByRole("textbox", { name: "Prompt", exact: true })
+    .and(page.locator(':not([data-slot="session-btw-panel"] *)'))
+
+  const side = panel.getByRole("textbox", { name: "Prompt", exact: true })
   const first = page.getByRole("tab", { name: "first question", exact: true })
   const second = page.getByRole("tab", { name: "second question", exact: true })
-  await expect(first).toBeVisible()
-  await expect(second).toHaveAttribute("data-selected", "")
-  await page.screenshot({ path: testInfo.outputPath("separate-tabs.png") })
-  expect(generations).toHaveLength(2)
-  expect(generations[1]?.prompt).not.toContain("first question")
-  expect(generations[1]?.prompt).not.toContain("First answer")
+
+  await main.fill("/btw first question")
+  await main.press("Enter")
+  await expect.poll(() => prompts.length).toBe(1)
+  await expect(side).toBeEditable()
+  await workspace.push([status("busy", 1, firstID)])
+  await expect(panel.getByRole("button", { name: "Stop", exact: true })).toBeVisible()
+  await answer(workspace, histories, prompts[0]!, "First answer")
+  await expect(panel.getByText("First answer", { exact: true })).toBeVisible()
+  await side.fill("First thread draft")
+  await main.fill("/btw second question")
+  await main.press("Enter")
+  await expect.poll(() => prompts.length).toBe(2)
+  await expect(side).toBeEditable()
+  await answer(workspace, histories, prompts[1]!, "Second answer")
+  await expect(panel.getByText("Second answer", { exact: true })).toBeVisible()
+  await expect(side).toHaveText("")
+  await side.fill("Second thread draft")
+  await first.click()
+  await expect(side).toHaveText("First thread draft")
+  await expect(panel.getByText("Second answer", { exact: true })).toHaveCount(0)
+  await side.fill("Explain the first answer")
+  await side.press("Shift+Enter")
+  await side.pressSequentially("with an example")
+  await expect(side).toHaveText("Explain the first answer\nwith an example")
+  await side.press("Enter")
+  await expect.poll(() => prompts.length).toBe(3)
+  expect(prompts[2]?.sessionID).toBe(firstID)
+  expect(prompts[2]?.body.text).toBe("Explain the first answer\nwith an example")
+  await expect(panel.getByText("First answer", { exact: true })).toBeVisible()
+  await expect(first).toHaveAttribute("data-selected", "")
+  await answer(workspace, histories, prompts[2]!, "Follow-up answer")
+  await expect(panel.getByText("Follow-up answer", { exact: true })).toBeVisible()
+  await second.click()
+  await expect(side).toHaveText("Second thread draft")
+  await expect(panel.getByText("First answer", { exact: true })).toHaveCount(0)
+  await first.click()
 
   await page.reload()
-  await expect(first).toBeVisible()
-  await expect(second).toHaveAttribute("data-selected", "")
-  await expect(panel.getByText("Second answer", { exact: true })).toBeVisible()
-  await first.click()
+  await expect(first).toHaveAttribute("data-selected", "")
   await expect(panel.getByText("First answer", { exact: true })).toBeVisible()
-  await expect(panel.getByText("Second answer", { exact: true })).toHaveCount(0)
-  await expect(panel.getByRole("textbox", { name: "Follow-up question", exact: true })).toBeEditable()
-  await page.screenshot({ path: testInfo.outputPath("restored-answer.png") })
+  await expect(panel.getByText("Follow-up answer", { exact: true })).toBeVisible()
 
-  // Closing a tab forgets its question; the other tab and its answer survive a reload.
+  // The newest page omits the first prompt; confirmed admission must not replay it on remount.
+  histories.get(firstID)!.push(
+    ...Array.from({ length: 30 }, (_, index) => {
+      const created = Date.now() + index * 2
+      const id = `msg_later_${index}`
+
+      return [
+        userMessage([userText(`Later question ${index}`)], { id, created }),
+        assistantMessage([{ id: `prt_later_${index}`, type: "text", text: `Later answer ${index}` }], {
+          id: `${id}_answer`,
+          parentID: id,
+          created: created + 1,
+        }),
+      ]
+    }).flat(),
+  )
+  running[firstID] = { type: "running" }
+  permissions[firstID] = [
+    {
+      id: "perm_restored",
+      sessionID: firstID,
+      permission: "shell",
+      patterns: ["git status"],
+      metadata: {},
+      always: [],
+    },
+  ]
+  const admitted = prompts.length
+  await page.reload()
+  await expect(first).toHaveAttribute("data-selected", "")
+  const restoredDock = panel.locator('[data-component="dock-prompt"][data-kind="permission"]')
+  await expect(restoredDock).toBeVisible()
+  await expect(page.locator('[data-component="dock-prompt"][data-kind="permission"]')).toHaveCount(1)
+  await restoredDock.getByRole("button", { name: "Allow once", exact: true }).click()
+  await expect(panel.getByRole("button", { name: "Stop", exact: true })).toBeVisible()
+  await panel.getByRole("button", { name: "Stop", exact: true }).click()
+  await expect.poll(() => interrupts).toEqual([firstID])
+  running[firstID] = { type: "idle" }
+  await workspace.push([status("idle", 1, firstID)])
+  await expect(panel.getByText("Later answer 29", { exact: true })).toBeVisible()
+  expect(prompts).toHaveLength(admitted)
+  await second.click()
+  await expect(panel.getByText("Second answer", { exact: true })).toBeVisible()
+  expect(new Set(prompts.map((input) => input.sessionID))).toEqual(new Set([firstID, secondID]))
+  expect(new Set(prompts.map((input) => input.body.id)).size).toBe(3)
   await first.click({ button: "middle" })
   await expect(first).toHaveCount(0)
   await expect(second).toHaveAttribute("data-selected", "")
   await expect(panel.getByText("Second answer", { exact: true })).toBeVisible()
-  await page.reload()
-  await expect(second).toHaveAttribute("data-selected", "")
-  await expect(panel.getByText("Second answer", { exact: true })).toBeVisible()
-  await expect(first).toHaveCount(0)
-  expect(generations).toHaveLength(2)
-  expect(prompts).toEqual([])
 })
 
-test("continues a native /btw thread with isolated drafts, retry and restored context", async ({ page }) => {
-  const held = Promise.withResolvers<void>()
-  const generations: { sessionID: string; prompt: string }[] = []
-  const prompts: unknown[] = []
-  const followup = "Explain the first answer\nwith an example"
+test("restores legacy tool-free answers as reference without replaying old questions", async ({ page }) => {
+  const parentID = "ses_btw_legacy"
+  const directory = "C:/OpenCode/BtwLegacy"
+  const prompts: { sessionID: string; body: Schema.JsonObject }[] = []
+  const synthetic: { sessionID: string; body: Schema.JsonObject }[] = []
+  const chatID = "legacy-thread"
+  const tab = `btw:${chatID}`
 
-  const { editor } = await openSession(page, {
-    name: "BtwFollowups",
+  await openSession(page, {
+    name: "BtwLegacy",
+    directory,
+    sessions: [{ id: parentID, title: "Legacy parent" }],
+    pageMessages: () => ({ items: [userMessage([userText("Parent history")])] }),
     onPrompt: (input) => prompts.push(input),
-    generate: async (input) => {
-      generations.push(input)
-
-      if (generations.length === 1) return { text: "Original thread answer" }
-
-      if (generations.length === 2) return { text: "Independent thread answer" }
-
-      if (generations.length === 3) {
-        await held.promise
-
-        return { text: " \n " }
-      }
-
-      if (generations.length === 4) return { text: "Recovered follow-up answer" }
-
-      return { text: "Answer using restored context" }
+    onSynthetic: (input) => synthetic.push(input),
+    seed: {
+      panes: { [parentID]: { review: true } },
+      storage: {
+        [workspaceKey(base64Encode(directory), `session:${parentID}:plugin.btw.chats`).replace(":workspace:", ":")]: {
+          chats: [
+            {
+              id: chatID,
+              question: "Legacy question",
+              answer: "Legacy answer",
+              turns: [
+                { question: "Legacy question", answer: "Legacy answer" },
+                { question: "Legacy follow-up", answer: "Legacy follow-up answer" },
+              ],
+            },
+          ],
+        },
+        "opencode.global.dat:layout": {
+          sessionTabs: {
+            [`local\u0000${base64Encode(directory)}/${parentID}`]: { all: [tab], active: tab, selected: { side: tab } },
+          },
+        },
+      },
     },
   })
 
   const panel = page.locator('[data-slot="session-btw-panel"]')
-  const composer = panel.getByRole("textbox", { name: "Follow-up question", exact: true })
-  const send = panel.getByRole("button", { name: "Send", exact: true })
-  const first = page.getByRole("tab", { name: "original question", exact: true })
-  const second = page.getByRole("tab", { name: "independent question", exact: true })
-  const questions = panel.locator('[data-slot="user-message-text"]')
-
-  await editor.fill("/btw original question")
-  await editor.press("Enter")
-  await expect(panel.getByText("Original thread answer", { exact: true })).toBeVisible()
-  await composer.fill("First thread draft")
-  await editor.fill("/btw independent question")
-  await editor.press("Enter")
-  await expect(panel.getByText("Independent thread answer", { exact: true })).toBeVisible()
-  await expect(composer).toHaveValue("")
-  await composer.fill("Second thread draft")
-  await first.click()
-  await expect(composer).toHaveValue("First thread draft")
-  await expect(panel.getByText("Independent thread answer", { exact: true })).toHaveCount(0)
-
-  // Exercise the real textarea's key handler: composition must not submit, Shift+Enter inserts a newline.
-  await composer.fill("Explain the first answer")
-  await composer.dispatchEvent("keydown", { key: "Enter", code: "Enter", isComposing: true })
-  await composer.dispatchEvent("keydown", { key: "Enter", code: "Enter", keyCode: 229 })
-  await expect(composer).toBeEditable()
-  await expect(composer).toHaveValue("Explain the first answer")
-  expect(generations).toHaveLength(2)
-  await composer.press("Shift+Enter")
-  await composer.pressSequentially("with an example")
-  await expect(composer).toHaveValue(followup)
-  expect(generations).toHaveLength(2)
-  await composer.press("Enter")
-  await expect(panel.getByRole("status")).toContainText("Working")
-  await expect(panel.getByText("Original thread answer", { exact: true })).toBeVisible()
-  await expect(questions).toHaveText(["original question", followup])
-  await expect(composer).toBeDisabled()
-  await expect(send).toBeDisabled()
-  await expect(composer).toHaveValue("")
-  await expect(first).toHaveAttribute("data-selected", "")
-  expect(generations).toHaveLength(3)
-  expect(generations[2]?.sessionID).toBe(generations[0]?.sessionID)
-  expect(generations[2]?.prompt).toContain("User: original question\nAssistant: Original thread answer")
-  expect(generations[2]?.prompt).toContain(`Latest side question:\n${followup}`)
-  expect(generations[2]?.prompt).not.toContain("independent question")
-  expect(generations[2]?.prompt).not.toContain("Independent thread answer")
-  expect(generations[2]?.prompt).not.toContain("Second thread draft")
-
-  await second.click()
-  await expect(composer).toHaveValue("Second thread draft")
-  await expect(composer).toBeEditable()
-  await expect(panel.getByText("Independent thread answer", { exact: true })).toBeVisible()
-  await first.click()
-  await expect(panel.getByRole("status")).toContainText("Working")
-  held.resolve()
-  await expect(panel.getByText("The model replied without any text.", { exact: true })).toBeVisible()
-  await expect(panel.getByText("Original thread answer", { exact: true })).toBeVisible()
-  await expect(composer).toBeDisabled()
-  await panel.getByRole("button", { name: "Retry", exact: true }).click()
-  await expect(panel.getByText("Recovered follow-up answer", { exact: true })).toBeVisible()
-  await expect(panel.getByText("Original thread answer", { exact: true })).toBeVisible()
-  await expect(questions).toHaveText(["original question", followup])
-  await expect(composer).toBeEditable()
-  expect(generations).toHaveLength(4)
-  expect(generations[3]).toEqual(generations[2])
-  await expect(first).toHaveAttribute("data-selected", "")
-  await expect(second).toBeVisible()
-
-  await page.reload()
-  await expect(first).toHaveAttribute("data-selected", "")
-  await expect(questions).toHaveText(["original question", followup])
-  await expect(panel.getByText("Original thread answer", { exact: true })).toBeVisible()
-  await expect(panel.getByText("Recovered follow-up answer", { exact: true })).toBeVisible()
-  await expect(panel.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0)
-  expect(generations).toHaveLength(4)
-  await composer.fill("What follows from both answers?")
-  await send.click()
-  await expect(panel.getByText("Answer using restored context", { exact: true })).toBeVisible()
-  expect(generations).toHaveLength(5)
-  expect(generations[4]?.prompt).toContain(
-    `User: original question\nAssistant: Original thread answer\n\nUser: ${followup}\nAssistant: Recovered follow-up answer`,
-  )
-  expect(generations[4]?.prompt).toContain("Latest side question:\nWhat follows from both answers?")
-  expect(generations[4]?.prompt).not.toContain("independent question")
-  await expect(first).toHaveAttribute("data-selected", "")
-  await second.click()
-  await expect(questions).toHaveText(["independent question"])
-  await expect(panel.getByText("Independent thread answer", { exact: true })).toBeVisible()
+  await expect(page.getByRole("tab", { name: "Legacy question", exact: true })).toBeVisible()
+  await page.getByRole("tab", { name: "Legacy question", exact: true }).click()
+  await expect(panel.getByText("Legacy answer", { exact: true })).toBeVisible()
+  await expect(panel.getByText("Legacy follow-up answer", { exact: true })).toBeVisible()
+  await expect(panel.getByRole("textbox", { name: "Prompt", exact: true })).toBeEditable()
+  await expect.poll(() => synthetic.length).toBe(1)
+  expect(synthetic[0]?.sessionID).toBe(`${parentID}_fork`)
+  expect(synthetic[0]?.body.resume).toBe(false)
+  expect(synthetic[0]?.body.text).toContain("Legacy follow-up answer")
   expect(prompts).toEqual([])
-  await expect(editor).toHaveText("")
+  await page.reload()
+  await expect(panel.getByText("Legacy follow-up answer", { exact: true })).toBeVisible()
+  expect(prompts).toEqual([])
+  expect(new Set(synthetic.map((input) => input.body.id)).size).toBe(1)
 })
 
-test("isolates concurrent side questions and makes interrupted and blank answers retryable", async ({ page }) => {
-  const held = Promise.withResolvers<void>()
-  const attempts: string[] = []
-  const prompts: unknown[] = []
+async function answer(
+  workspace: Awaited<ReturnType<typeof openSession>>,
+  histories: Map<string, SessionMessageInfo[]>,
+  input: { sessionID: string; body: Schema.JsonObject },
+  text: string,
+) {
+  const id = String(input.body.id)
+  const textEvents = partUpdated({ id: `prt_${id}`, messageID: `${id}_answer`, type: "text", text })
 
-  const { editor } = await openSession(page, {
-    name: "BtwConcurrent",
-    onPrompt: (input) => prompts.push(input),
-    generate: async (input) => {
-      attempts.push(input.prompt)
+  const response = assistantMessage([{ id: `prt_${id}`, type: "text", text }], {
+    id: `${id}_answer`,
+    parentID: id,
+    created: Date.now() + 1,
+  })
 
-      if (input.prompt.includes("slow question") && attempts.length === 1) {
-        await held.promise
+  histories
+    .get(input.sessionID)!
+    .push(userMessage([userText(String(input.body.text))], { id, created: Date.now() }), response)
+  await stream(workspace, input.sessionID, [
+    inboxEnqueued({
+      sessionID: input.sessionID,
+      inboxID: id,
+      item: { type: "user", payload: { text: String(input.body.text) }, delivery: "steer" },
+    }),
+    inboxDelivered({ sessionID: input.sessionID, inboxID: id }),
+    stepStarted(response),
+    ...textEvents,
+    messageUpdated(response),
+    status("idle", 1, input.sessionID),
+  ])
+}
 
-        return { text: "Abandoned answer" }
+async function stream(
+  workspace: Awaited<ReturnType<typeof openSession>>,
+  sessionID: string,
+  events: readonly OpenCodeEvent[],
+) {
+  await workspace.push(
+    events.map((event) => {
+      const input = {
+        ...event,
+        created: Date.now(),
+        location: { directory: workspace.directory },
+        data: { ...event.data, sessionID },
       }
 
-      // A reply with only a tool call or reasoning reaches the panel as blank text.
-      if (input.prompt.includes("blank question")) {
-        return {
-          text:
-            attempts.filter((item) => item.includes("blank question")).length === 1 ? "   \n  " : "Recovered answer",
-        }
-      }
+      if ("durable" in input) input.durable = { ...input.durable, aggregateID: sessionID }
 
-      return { text: input.prompt.includes("fast question") ? "Fast answer" : "Retried answer" }
-    },
-  })
-
-  const panel = page.locator('[data-slot="session-btw-panel"]')
-  await editor.fill("/btw slow question")
-  await editor.press("Enter")
-  await expect(panel.getByRole("status")).toContainText("Working")
-  await editor.fill("/btw fast question")
-  await editor.press("Enter")
-  await expect(panel.getByText("Fast answer", { exact: true })).toBeVisible()
-  await page.getByRole("tab", { name: "slow question", exact: true }).click()
-  await expect(panel.getByRole("status")).toContainText("Working")
-  await expect(panel.getByText("Fast answer", { exact: true })).toHaveCount(0)
-
-  await page.reload()
-  await expect(panel.getByText("Couldn’t answer that question", { exact: true })).toBeVisible()
-  await expect(panel.getByRole("alert")).toContainText("Couldn’t answer that question")
-  expect(attempts).toHaveLength(2)
-  await panel.getByRole("button", { name: "Retry", exact: true }).click()
-  await expect(panel.getByText("Retried answer", { exact: true })).toBeVisible()
-  expect(attempts).toHaveLength(3)
-  expect(attempts[2]).toContain("slow question")
-  expect(attempts[2]).not.toContain("fast question")
-  held.resolve()
-  await page.getByRole("tab", { name: "fast question", exact: true }).click()
-  await expect(panel.getByText("Fast answer", { exact: true })).toBeVisible()
-  await page.getByRole("tab", { name: "slow question", exact: true }).click()
-  await expect(panel.getByText("Retried answer", { exact: true })).toBeVisible()
-  await expect(panel.getByText("Abandoned answer", { exact: true })).toHaveCount(0)
-  await expect(panel.getByRole("textbox", { name: "Follow-up question", exact: true })).toBeEditable()
-
-  await editor.fill("/btw blank question")
-  await editor.press("Enter")
-  await expect(page.getByRole("tab", { name: "blank question", exact: true })).toHaveAttribute("data-selected", "")
-  await expect(panel.getByText("Couldn’t answer that question", { exact: true })).toBeVisible()
-  await expect(panel.getByText("The model replied without any text.", { exact: true })).toBeVisible()
-  await expect(panel.getByRole("alert")).toContainText("Couldn’t answer that question")
-  await panel.getByRole("button", { name: "Retry", exact: true }).click()
-  await expect(panel.getByText("Recovered answer", { exact: true })).toBeVisible()
-  await expect(panel.getByText("Couldn’t answer that question", { exact: true })).toHaveCount(0)
-  expect(attempts.filter((item) => item.includes("blank question"))).toHaveLength(2)
-  expect(prompts).toEqual([])
-})
-
-test("marks a side question answered behind another tab until it is shown", async ({ page }) => {
-  const held = Promise.withResolvers<void>()
-
-  const { editor } = await openSession(page, {
-    name: "BtwUnread",
-    generate: async (input) => {
-      if (!input.prompt.includes("slow question")) return { text: "Fast answer" }
-      await held.promise
-
-      return { text: "Slow answer" }
-    },
-  })
-
-  const panel = page.locator('[data-slot="session-btw-panel"]')
-  const slow = page.getByRole("tab", { name: "slow question", exact: true })
-  const fast = page.getByRole("tab", { name: "fast question", exact: true })
-  const unread = page.getByRole("tab", { name: "slow question New answer", exact: true })
-  await editor.fill("/btw slow question")
-  await editor.press("Enter")
-  await expect(panel.getByRole("status")).toContainText("Working")
-  await editor.fill("/btw fast question")
-  await editor.press("Enter")
-  await expect(panel.getByText("Fast answer", { exact: true })).toBeVisible()
-  await expect(fast).toHaveAttribute("data-selected", "")
-  await expect(slow).toBeVisible()
-  held.resolve()
-  await unread.click()
-  await expect(panel.getByText("Slow answer", { exact: true })).toBeVisible()
-  await expect(slow).toHaveAttribute("data-selected", "")
-  await expect(unread).toHaveCount(0)
-})
-
-test("keeps many long-titled side tabs usable at a narrow desktop width", async ({ page }, testInfo) => {
-  await page.setViewportSize({ width: 900, height: 700 })
-
-  const { editor } = await openSession(page, {
-    name: "BtwOverflow",
-    generate: () => ({ text: "Saved overflow answer" }),
-  })
-
-  const panel = page.locator('[data-slot="session-btw-panel"]')
-  const questions = Array.from({ length: 12 }, (_, index) => `Side ${index + 1}: ${"long-title-".repeat(30)}`)
-
-  for (const question of questions) {
-    await editor.fill(`/btw ${question}`)
-    await editor.press("Enter")
-    await expect(page.getByRole("tab", { name: question, exact: true })).toHaveAttribute("data-selected", "")
-    await expect(panel.getByText("Saved overflow answer", { exact: true })).toBeVisible()
-  }
-
-  await expect(page.getByRole("tab", { name: /^Side \d+:/ })).toHaveCount(12)
-  await expect(panel.getByRole("textbox", { name: "Follow-up question", exact: true })).toBeEditable()
-  await page.reload()
-  await expect(page.getByRole("tab", { name: /^Side \d+:/ })).toHaveCount(12)
-  await expect(panel.getByText("Saved overflow answer", { exact: true })).toBeVisible()
-  await page.screenshot({ path: testInfo.outputPath("narrow-many-tabs.png") })
-})
-
-test("answers /btw in the side panel without admitting a prompt", async ({ page }) => {
-  await page.clock.install()
-  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
-  const generations: { sessionID: string; prompt: string }[] = []
-  const prompts: unknown[] = []
-  const generated = Promise.withResolvers<void>()
-  const leftBehind = Promise.withResolvers<void>()
-  const main = { id: "ses_btw_sidebar", title: "Side question session" }
-  const other = { id: "ses_btw_sidebar_other", title: "Other side question session" }
-  const ownerWarnings: string[] = []
-  page.on("console", (message) => {
-    if (message.text().includes("computations created outside a `createRoot` or `render`"))
-      ownerWarnings.push(message.text())
-  })
-
-  const { editor } = await openSession(page, {
-    name: "BtwSidebar",
-    sessions: [main, other],
-    onPrompt: (input) => prompts.push(input),
-    generate: async (input) => {
-      generations.push(input)
-
-      if (input.sessionID === other.id) return { text: "This answer belongs to the **other session**." }
-
-      if (input.prompt.includes("left behind")) {
-        await leftBehind.promise
-
-        return { text: "This answer arrived after the user left." }
-      }
-
-      await generated.promise
-
-      return {
-        text: "The retry loop uses **exponential backoff** and stops after three attempts.\n\n```ts\nconst delay = 2 ** attempt\n```",
-      }
-    },
-  })
-
-  await editor.fill("/btw")
-  const suggestion = page.locator('[data-suggestion-id="btw.ask"]')
-  await expect(suggestion).toBeVisible()
-  await suggestion.click()
-  await expect(editor).toHaveText("/btw ")
-  await editor.press("Enter")
-  const panel = page.locator('[data-slot="session-btw-panel"]')
-  await expect(panel).toBeHidden()
-  await expect(page.getByText("Add a question after /btw", { exact: true })).toBeVisible()
-  expect(generations).toEqual([])
-  expect(prompts).toEqual([])
-
-  await editor.fill("/btw how does the retry loop work?")
-  await editor.press("Enter")
-  await expect(panel).toBeVisible()
-  await expect(panel.getByRole("textbox", { name: "Follow-up question", exact: true })).toBeDisabled()
-  await expect(panel.getByRole("status")).toContainText("Working")
-  await expect(page.getByRole("tab", { name: "how does the retry loop work?", exact: true })).toHaveAttribute(
-    "data-selected",
-    "",
+      return validateTimelineEvent(input)
+    }),
   )
-  generated.resolve()
-  await expect(panel.getByText("how does the retry loop work?", { exact: true })).toBeVisible()
-  await expect(panel.getByText("exponential backoff", { exact: false })).toBeVisible()
-  await expect(panel.getByText("const delay = 2 ** attempt", { exact: true })).toBeVisible()
-  await expect(panel.getByRole("button", { name: "Copy message", exact: true })).toHaveCount(1)
-  await expect(panel.getByRole("button", { name: "Revert to here", exact: true })).toHaveCount(0)
-  await expect(panel.getByRole("button", { name: "Copy answer", exact: true })).toHaveCount(1)
-  await expect(panel.locator('[data-slot="text-part-meta"]')).toContainText(/\d+s/)
-  const feedback = page.getByRole("tooltip", { name: "Copied", exact: true })
-
-  for (const [component, label] of [
-    ["user-message", "Copy message"],
-    ["text-part", "Copy answer"],
-  ]) {
-    const row = panel.locator(`[data-component="${component}"]`)
-
-    const button = row.getByRole("button", { name: label, exact: true })
-
-    await row.hover()
-    await button.click()
-    await expect(feedback).toBeVisible()
-    await page.clock.fastForward(1_000)
-    await expect(feedback).toHaveCSS("opacity", "1")
-    await expect(row.getByRole("button", { name: "Copied", exact: true })).toBeVisible()
-    await page.clock.fastForward(1_000)
-    await expect(button).toBeVisible()
-    await expect(page.getByRole("tooltip")).toBeHidden()
-  }
-
-  expect(generations).toHaveLength(1)
-  expect(generations[0]?.sessionID).toBe(main.id)
-  expect(generations[0]?.prompt).toContain("how does the retry loop work?")
-  expect(prompts).toEqual([])
-  await expect(editor).toHaveText("")
-
-  await page.locator(`[data-titlebar-tab-link][href="${sessionHref(other.id)}"]`).click()
-  await expectSessionTitle(page, other.title)
-  await editor.fill("/btw what belongs here?")
-  await editor.press("Enter")
-  await expect(panel.getByText("other session", { exact: false })).toBeVisible()
-  await page.locator(`[data-titlebar-tab-link][href="${sessionHref(main.id)}"]`).click()
-  await expectSessionTitle(page, main.title)
-  await expect(panel.getByText("exponential backoff", { exact: false })).toBeVisible()
-  await expect(panel.getByText("other session", { exact: false })).toHaveCount(0)
-
-  await editor.fill("/btw is this question left behind?")
-  await editor.press("Enter")
-  await expect(panel.getByRole("status")).toContainText("Working")
-  await page.locator(`[data-titlebar-tab-link][href="${sessionHref(other.id)}"]`).click()
-  await expectSessionTitle(page, other.title)
-  await page.locator(`[data-titlebar-tab-link][href="${sessionHref(main.id)}"]`).click()
-  await expectSessionTitle(page, main.title)
-  // Leaving the session does not abandon its question: it is still working, and its answer lands once it arrives.
-  await expect(panel.getByRole("status")).toContainText("Working")
-  await page.getByRole("button", { name: "Home", exact: true }).click()
-  await expect(page).toHaveURL(/\/$/)
-  leftBehind.resolve()
-  await page.locator(`[data-titlebar-tab-link][href="${sessionHref(main.id)}"]`).click()
-  await expectSessionTitle(page, main.title)
-  await expect(panel.getByText("This answer arrived after the user left.", { exact: true })).toBeVisible()
-  await expect(panel.getByText("Couldn’t answer that question", { exact: true })).toHaveCount(0)
-  expect(generations.filter((item) => item.prompt.includes("left behind"))).toHaveLength(1)
-
-  await page.reload()
-  await expectSessionTitle(page, main.title)
-  await expect(page.getByRole("tab", { name: "is this question left behind?", exact: true })).toHaveAttribute(
-    "data-selected",
-    "",
-  )
-  await expect(panel.getByText("This answer arrived after the user left.", { exact: true })).toBeVisible()
-  await expect(panel.getByRole("status")).toHaveCount(0)
-  await page.getByRole("tab", { name: "how does the retry loop work?", exact: true }).click()
-  await expect(panel.getByText("exponential backoff", { exact: false })).toBeVisible()
-  await page.getByRole("button", { name: "Home", exact: true }).click()
-  await expect(page).toHaveURL(/\/$/)
-  await page.locator(`[data-titlebar-tab-link][href="${sessionHref(main.id)}"]`).click()
-  await expectSessionTitle(page, main.title)
-  await expect(page.getByRole("tab", { name: "how does the retry loop work?", exact: true })).toHaveAttribute(
-    "data-selected",
-    "",
-  )
-  await expect(panel.getByText("exponential backoff", { exact: false })).toBeVisible()
-  expect(ownerWarnings).toEqual([])
-})
+}

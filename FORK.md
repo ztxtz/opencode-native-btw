@@ -37,4 +37,4 @@ Install `packages/desktop/dist/mac-arm64/OpenCode BTW.app` as **`/Applications/O
 - `packages/gui-plugins`: `bun test src/btw/machine.test.ts src/btw/prompt.test.ts`.
 - `packages/app`: `PLAYWRIGHT_PORT=4317 bun run test:e2e:built -- e2e/regression/btw-sidebar.spec.ts --project=chromium --retries=0`.
 
-The native keeper suite owns follow-up and session-isolation coverage. Real-provider verification must also confirm tool execution and that the main transcript remains unchanged.
+The native keeper suite covers composer/model/draft isolation, tools and permissions, side-only Stop, independent threads, restoration beyond one history page, and legacy answers without replay. Real-provider verification must also confirm tool execution and that the main transcript remains unchanged.
