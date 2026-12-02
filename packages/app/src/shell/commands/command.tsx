@@ -384,7 +384,7 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
 
       batch(() =>
         registered().forEach((opt) => {
-          if (!opt.title) return
+          if (!opt.title || (opt.hidden && opt.follows)) return
           setCatalog(
             actionId(opt.id),
             reconcile({

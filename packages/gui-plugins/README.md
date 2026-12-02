@@ -399,10 +399,24 @@ when the agent uses the tab. `close` returns true only for a tab closed now; a p
 | `BuiltinPromptGate`                                     | Work the host waits for, for at most one second, before it sends a prompt or a command         |
 | `BuiltinStore`, `BuiltinStoreFrom`                      | Window stores imported from parts of the app's own keys                                        |
 | `builtinContext(ctx)`                                   | `ctx.desktop.forceFocus`, `ctx.locale.setDirection`, `ctx.provideFor` for per-consumer contracts |
+| `BuiltinUi`, `BuiltinSessionPaneProps`                  | `builtinContext(ctx).ui.SessionPane`: a native conversation in an existing session, without routing |
 | `builtinMainContext(ctx)`, `MainStoreFrom`, `Lifecycle` | Main stores imported from settings files or other namespaces, and `lifecycle.restart(handoff)` |
 | `builtinCatalog(catalog)`, `BuiltinCatalog`             | Locales other than English as loaders, loaded when the user picks the locale                   |
 
 Each registry token has the same id as the public one, so the host reads every item through it. The host builds every context with the built-in members; `builtinContext` and `builtinMainContext` only type them. A plugin bundle's catalog holds every locale inline, and the host rejects a bundle whose catalog has a loader.
+
+`ui.SessionPane` takes an existing `sessionID` on the panel's server and `visible`, and owns its private cache,
+persisted composer, queue, native transcript and permission/form docks. `firstMessageID` hides copied history;
+persist `onInitialPrompt`'s server `created` value as `startTime` so later pages remain visible after that first message
+leaves the loaded window. Optional `initialPrompt: { id, text }` is admitted idempotently only after the pane anchors
+history; persist its stable id before mounting. Optional `initialContext: { id, text }` adds historical reference as
+synthetic, admit-only input, never a replay of old user actions. `prefix` renders read-only legacy content above the
+transcript, and `excludeSlashCommands` omits owner-selected command names. The pane never autofocuses or changes the
+main route or draft; errors stay in the pane with a retry action. To inherit context without reporting completion into
+another session, pass a session made by `session.fork`, not a subagent created with `parentID`.
+Once `startTime` confirms admission, the pane skips both initial admissions; keep the initial descriptors so their
+identities continue to hide historical reference rows on restore. Unconfirmed recovery uses the raw idempotent API
+and re-reads the private cache instead of inserting an optimistic duplicate of an older, already-delivered input.
 
 ```ts
 i18n: builtinCatalog({ en, de: () => import("./i18n/de") }),

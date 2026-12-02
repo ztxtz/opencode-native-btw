@@ -28,6 +28,12 @@ const Chats = Schema.Struct({
       created: Schema.optional(Schema.Number),
       duration: Schema.optional(Schema.Number),
       turns: Schema.optional(Schema.Array(Turn)),
+      native: Schema.optional(Schema.Boolean),
+      firstMessageID: Schema.optional(Schema.String),
+      contextID: Schema.optional(Schema.String),
+      forkID: Schema.optional(Schema.String),
+      startTime: Schema.optional(Schema.Number),
+      prepared: Schema.optional(Schema.Boolean),
     }),
   ),
 })

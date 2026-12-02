@@ -223,7 +223,7 @@ function createCommentSession(scope: ServerScope, dir: string, id: string | unde
 export const { use: useComments, provider: CommentsProvider } = createSimpleContext({
   name: "Comments",
   gate: false,
-  init: () => {
+  init: (props: { sessionID?: string }) => {
     const params = useParams()
     const sdk = useWorkspaceLocation()
     const serverSDK = useServerSDK()
@@ -255,7 +255,9 @@ export const { use: useComments, provider: CommentsProvider } = createSimpleCont
       return cache.get(key).value
     }
 
-    const session = createMemo(() => load(base64Encode(sdk().directory), params.id))
+    const session = createMemo(() =>
+      load(base64Encode(sdk().directory), "sessionID" in props ? props.sessionID : params.id),
+    )
 
     return {
       ready: () => session().ready(),

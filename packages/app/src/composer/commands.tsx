@@ -16,6 +16,9 @@ const withCategory = (category: string) => {
   return (option: Omit<CommandOption, "category">): CommandOption => ({
     ...option,
     category,
+    when: (event) =>
+      (!option.when || option.when(event)) &&
+      !(event.target instanceof Element && event.target.closest("[data-composer-drop-scope]")),
   })
 }
 

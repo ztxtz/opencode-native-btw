@@ -1,6 +1,6 @@
 import type { SessionUserActions } from "@opencode/session-ui/message"
 import type { ShellOutputInput } from "@opencode/client/promise"
-import { getFilename, sameDirectory } from "@opencode/util/path"
+import { sameDirectory } from "@opencode/util/path"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { isScrollKeyTarget, scrollKey, scrollKeyOwner } from "@opencode/ui/scroll-view"
 import { makeEventListener } from "@solid-primitives/event-listener"
@@ -55,6 +55,7 @@ import { SessionLocationMissing } from "./location-missing"
 import { SessionPluginPills } from "./plugin-pills"
 import { createTimelineActions, type TimelineActionsView, type TimelinePendingActions } from "./timeline-actions"
 import type { MountedSession, SessionScreen } from "@opencode/plugin/gui"
+import { createSessionAttachmentOpener } from "../open-attachment"
 
 export function createActiveSessionRegion(input: {
   session: SessionModel
@@ -110,38 +111,7 @@ export function createActiveSessionRegion(input: {
     ),
   )
 
-  const openAttachment: NonNullable<SessionUserActions["openAttachment"]> = (file) => {
-    const source = file.source
-    const fileData = "data" in file ? file.data : undefined
-    const fileUri = "uri" in file ? file.uri : undefined
-
-    const inlineUrl =
-      source?.type === "uri" ? source.uri : fileData !== undefined ? `data:${file.mime};base64,${fileData}` : undefined
-
-    const download = () => {
-      void (
-        inlineUrl
-          ? Promise.resolve(inlineUrl)
-          : fileUri
-            ? server.media.load(fileUri, file.mime)
-            : Promise.resolve(undefined)
-      ).then((url) => {
-        if (!url) return
-        const anchor = document.createElement("a")
-        anchor.href = url
-        anchor.download = getFilename(file.name) || "attachment"
-        anchor.click()
-      })
-    }
-
-    const path = file.name ?? ""
-    const absolute = path.startsWith("/") || path.startsWith("\\\\") || /^[a-zA-Z]:[\\/]/.test(path)
-
-    if (!platform.revealPath || !absolute) return download()
-    void platform.revealPath(path).then((revealed) => {
-      if (!revealed) download()
-    }, download)
-  }
+  const openAttachment = createSessionAttachmentOpener({ media: server.media, revealPath: platform.revealPath })
 
   const openParent = () => {
     const id = input.session.data.parentID()

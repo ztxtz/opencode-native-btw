@@ -308,7 +308,7 @@ function copyChoice(choice: ModelChoice): ModelChoice {
 
 export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   name: "Local",
-  init: () => {
+  init: (props: { sessionID?: string }) => {
     const params = useParams()
     const sdk = useWorkspaceLocation()
     const data = useData()
@@ -319,7 +319,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const settings = useSettings()
     const configuredModel = useConfiguredModel()
 
-    const id = createMemo(() => params.id || undefined)
+    const id = createMemo(() => ("sessionID" in props ? props.sessionID : params.id) || undefined)
 
     const list = createMemo(() =>
       normalizeAgentList(data.location.agent.list({ directory: sdk().directory }) ?? []).filter(

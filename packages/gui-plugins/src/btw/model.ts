@@ -1,20 +1,23 @@
 import { batch, createSignal, onCleanup, untrack } from "solid-js"
-import { createStore } from "solid-js/store"
 import { showToast } from "@opencode/ui/toast"
 import { uuid } from "@opencode/util/uuid"
+import { SessionMessage } from "@opencode/schema/session-message"
 import type { MountedSession, SetupContext } from "@opencode/plugin/gui"
 import type Btw from "./index"
-import { btwChatView, btwTabView, createBtwState, transitionBtw, type BtwEffect, type BtwEvent } from "./machine"
-import { btwPrompt } from "./prompt"
+import {
+  btwChatView,
+  btwTabView,
+  createBtwState,
+  transitionBtw,
+  type BtwEffect,
+  type BtwEvent,
+  type BtwSavedChat,
+} from "./machine"
 
-/** Native side conversations per session, one thread per tab, stored until the tab closes. */
+/** Owns side-session identity only. Native SessionPane owns all prompt admission and execution. */
 export function createBtw(ctx: SetupContext<typeof Btw>) {
   const [state, setState] = createSignal(createBtwState())
-  // Driver handles only: the machine decides which attempt runs, these end its request.
-  const inFlight = new Map<number, AbortController>()
-  // Tabs whose answer or failure arrived while they were open but not shown, by `${session key}\n${tab id}`.
-  const [unread, setUnread] = createStore<Record<string, boolean | undefined>>({})
-  const [drafts, setDrafts] = createStore<Record<string, string | undefined>>({})
+  const bootstraps = new Map<number, AbortController>()
 
   const saved = (session: MountedSession) => {
     const store = ctx.stores.chats(session)
@@ -22,45 +25,27 @@ export function createBtw(ctx: SetupContext<typeof Btw>) {
     return store.ready() ? (store.value?.chats ?? []) : undefined
   }
 
-  // Effects act on `session`, the session of the action or request that caused the event.
   const dispatch = (event: BtwEvent, session?: MountedSession) => {
-    const previous = untrack(state)
-    const result = transitionBtw(previous, event)
+    const result = transitionBtw(untrack(state), event)
 
     batch(() => {
-      if (result.state !== previous) setState(result.state)
+      setState(result.state)
       result.effects.forEach((effect) => run(effect, session))
     })
-
-    return result.state !== previous
   }
 
-  const run = (effect: BtwEffect, session: MountedSession | undefined) => {
+  const run = (effect: BtwEffect, session?: MountedSession) => {
     if (effect.type === "abort") {
-      const controller = inFlight.get(effect.attempt)
-      inFlight.delete(effect.attempt)
-      controller?.abort()
+      bootstraps.get(effect.attempt)?.abort(effect.reason)
+      bootstraps.delete(effect.attempt)
 
       return
     }
 
-    // SAFETY: only `disposed` and `sessions.pruned` dispatch without a session, and the machine answers those with
-    // `abort` alone.
     if (!session) return
-    const store = ctx.stores.chats(session)
 
-    if (effect.type === "persist-question") {
-      // Desktop storage loads asynchronously; a write before load queues and lands once it loads, while the machine
-      // already shows the chat. The session's store lives while its tab stays open.
-      store.update((draft) => {
-        draft.chats.push({
-          id: effect.id,
-          question: effect.question,
-          created: effect.created,
-          agent: effect.agent,
-          model: effect.model,
-        })
-      })
+    if (effect.type === "interrupt-fork") {
+      void session.server.client.session.interrupt({ sessionID: effect.forkID }).catch(() => undefined)
 
       return
     }
@@ -71,173 +56,173 @@ export function createBtw(ctx: SetupContext<typeof Btw>) {
       return
     }
 
-    if (effect.type === "persist-answer") {
-      store.update((draft) => {
-        const chat = draft.chats.find((item) => item.id === effect.id)
+    if (effect.type === "persist-chat") {
+      ctx.stores.chats(session).update((draft) => {
+        const index = draft.chats.findIndex((chat) => chat.id === effect.chat.id)
 
-        if (!chat) return
-        chat.answer = effect.answer
-        chat.duration = effect.duration
+        const chat = {
+          ...effect.chat,
+          turns: effect.chat.turns?.map((turn) => ({ ...turn })),
+        }
 
-        if (effect.agent) chat.agent = effect.agent
+        if (index < 0) draft.chats.push(chat)
 
-        if (effect.model) chat.model = effect.model
-      })
-
-      return
-    }
-
-    if (effect.type === "persist-turns") {
-      store.update((draft) => {
-        const chat = draft.chats.find((item) => item.id === effect.id)
-
-        if (chat) chat.turns = effect.turns.map((turn) => ({ ...turn }))
+        if (index >= 0) draft.chats[index] = chat
       })
 
       return
     }
 
     if (effect.type === "delete-chat") {
-      store.update((draft) => {
-        draft.chats = draft.chats.filter((item) => item.id !== effect.id)
+      ctx.stores.chats(session).update((draft) => {
+        draft.chats = draft.chats.filter((chat) => chat.id !== effect.id)
       })
 
       return
     }
 
-    generate(session, effect)
+    void bootstrap(session, effect)
   }
 
-  // In-flight questions keep running when the user leaves their session and answer into its store; only a reload,
-  // closing the question's tab or session, or disposing the plugin abandons one, which leaves it retryable.
-  const generate = (session: MountedSession, effect: Extract<BtwEffect, { type: "generate" }>) => {
-    const key = session.key
-    const result = { sessionKey: key, id: effect.id, attempt: effect.attempt }
+  const bootstrap = async (session: MountedSession, effect: Extract<BtwEffect, { type: "bootstrap" }>) => {
     const controller = new AbortController()
+    bootstraps.set(effect.attempt, controller)
+    const result = { sessionKey: session.key, id: effect.chat.id, attempt: effect.attempt }
+    const inactive = () => controller.signal.aborted || ctx.signal.aborted
 
-    // A closed tab or a superseded retry already aborted its attempt, so only a current attempt marks its tab.
-    const settle = (event: BtwEvent) => {
-      const current = inFlight.has(effect.attempt)
-      dispatch(event, session)
+    try {
+      const fork = effect.chat.forkID
+        ? await session.server.client.session.get({ sessionID: effect.chat.forkID })
+        : await session.server.client.session.fork({ sessionID: session.id }).catch(async (cause) => {
+            if (!(cause instanceof Error) || !("kind" in cause) || cause.kind !== "empty_session") throw cause
 
-      if (current && ctx.layout.state(`${ctx.id}:${effect.id}`, session) !== "visible")
-        setUnread(`${key}\n${effect.id}`, true)
+            const parent = await session.server.client.session.get({ sessionID: session.id })
+
+            if (inactive()) throw cause
+
+            return session.server.client.session.create({
+              location: parent.location,
+              agent: effect.chat.agent ?? parent.agent,
+              model: effect.chat.model ?? parent.model,
+              permissions: parent.permissions,
+            })
+          })
+
+      // Capture identity before preparation so retries reuse the same fork if archiving or selection fails.
+      if (!inactive()) dispatch({ type: "fork.created", ...result, forkID: fork.id }, session)
+      await session.server.client.session.update({
+        sessionID: fork.id,
+        archived: true,
+        metadata: { ...fork.metadata, hidden: true, embedded: true, sourceSessionID: session.id },
+      })
+
+      if (inactive()) {
+        if (controller.signal.reason === "closed") await session.server.client.session.interrupt({ sessionID: fork.id })
+
+        return
+      }
+
+      if (!effect.chat.prepared && effect.chat.agent && fork.agent !== effect.chat.agent)
+        await session.server.client.session.switchAgent({ sessionID: fork.id, agent: effect.chat.agent })
+
+      if (!effect.chat.prepared && effect.chat.model)
+        await session.server.client.session.switchModel({ sessionID: fork.id, model: effect.chat.model })
+
+      if (inactive()) return
+      dispatch({ type: "fork.ready", ...result }, session)
+    } catch (cause) {
+      if (inactive()) return
+      dispatch(
+        {
+          type: "fork.failed",
+          ...result,
+          message: cause instanceof Error ? cause.message : String(cause),
+        },
+        session,
+      )
     }
-
-    // No client deadline: the server ends a stalled request with the provider's timeouts and answers it as a failure.
-    inFlight.set(effect.attempt, controller)
-
-    session.server.client.session
-      .generate(
-        { sessionID: session.id, prompt: btwPrompt(effect.question, effect.history) },
-        { signal: AbortSignal.any([ctx.signal, controller.signal]) },
-      )
-      .then(
-        (reply) => {
-          if (ctx.signal.aborted) return
-          settle({ type: "generate.succeeded", ...result, text: reply.text, now: Date.now() })
-        },
-        (cause) => {
-          if (ctx.signal.aborted) return
-          const message = cause instanceof Error ? cause.message : String(cause)
-          settle({ type: "generate.failed", ...result, message })
-        },
-      )
   }
 
   onCleanup(() => dispatch({ type: "disposed" }))
 
-  const selection = (session: MountedSession) => {
-    const info = session.id ? session.server.data.session.get(session.id) : undefined
-    const messages = session.id ? session.server.data.session.message.list(session.id) : []
+  const activate = (session: MountedSession, id: string, retry = false) => {
+    const view = btwChatView(untrack(state), saved(session), session.key, id)
 
-    const lastAgent = messages.findLast(
-      (item) => item.type === "assistant" || item.type === "agent-switched",
-    )
+    if (!("chat" in view) || (view.phase !== "unbound" && !(retry && view.phase === "failed"))) return
 
-    const lastModel = messages.findLast(
-      (item) => item.type === "assistant" || item.type === "model-switched",
-    )
-
-    const agent = info?.agent ?? (lastAgent?.type === "assistant" || lastAgent?.type === "agent-switched" ? lastAgent.agent : undefined)
-    const model = info?.model ?? (lastModel?.type === "assistant" || lastModel?.type === "model-switched" ? lastModel.model : undefined)
-
-    return {
-      agent,
-      model: model ? { providerID: model.providerID, id: model.id, variant: model.variant } : undefined,
-    }
-  }
-
-  const ask = (value?: string) => {
-    const question = value?.trim()
-
-    if (!question) {
-      showToast({ title: ctx.t("question.required") })
-
-      return
+    const chat: BtwSavedChat = {
+      ...view.chat,
+      firstMessageID: view.chat.firstMessageID ?? SessionMessage.ID.create(),
+      contextID: view.chat.contextID ?? SessionMessage.ID.create(),
     }
 
-    const session = ctx.sessions.current()
-
-    if (!session?.id) return
-
-    dispatch(
-      { type: "chat.asked", sessionKey: session.key, id: uuid(), question, created: Date.now(), ...selection(session) },
-      session,
-    )
+    dispatch({ type: "chat.activated", sessionKey: session.key, chat, retry }, session)
   }
 
   return {
-    ask,
-    followup: (session: MountedSession, id: string, question: string) =>
+    ask: (value?: string) => {
+      const question = value?.trim()
+
+      if (!question) {
+        showToast({ title: ctx.t("question.required") })
+
+        return
+      }
+
+      const session = ctx.sessions.current()
+
+      if (!session?.id) return
+      const info = session.server.data.session.get(session.id)
+      const selectedModel = ctx.screen.current()?.composer.model()
+
       dispatch(
         {
-          type: "chat.followed-up",
+          type: "chat.asked",
           sessionKey: session.key,
-          id,
-          question,
-          created: Date.now(),
-          saved: saved(session)?.find((item) => item.id === id),
-          ...selection(session),
-        },
-        session,
-      ),
-    draft: (session: MountedSession, id: string) => drafts[`${session.key}\n${id}`] ?? "",
-    setDraft: (session: MountedSession, id: string, text: string) => setDrafts(`${session.key}\n${id}`, text),
-    tab: (session: MountedSession, id: string) => btwTabView(state(), saved(session), session.key, id),
-    view: (session: MountedSession, id: string) => btwChatView(state(), saved(session), session.key, id),
-    retry: (session: MountedSession, id: string) => {
-      dispatch(
-        {
-          type: "chat.retried",
-          sessionKey: session.key,
-          id,
-          now: Date.now(),
-          saved: saved(session)?.find((item) => item.id === id),
-          ...selection(session),
+          chat: {
+            id: uuid(),
+            question,
+            created: Date.now(),
+            native: true,
+            firstMessageID: SessionMessage.ID.create(),
+            // The GUI SDK exposes the selected model, but not a selected-agent accessor.
+            agent: info?.agent,
+            model: selectedModel
+              ? { providerID: selectedModel.providerID, id: selectedModel.modelID, variant: selectedModel.variant }
+              : info?.model,
+          },
         },
         session,
       )
     },
-    /** The tab got its answer or failure while hidden and has not been shown since. */
-    unread: (session: MountedSession, id: string) => !!unread[`${session.key}\n${id}`],
-    seen: (session: MountedSession, id: string) => setUnread(`${session.key}\n${id}`, undefined),
-    /** Closing a tab forgets its question and answer. */
+    activate,
+    tab: (session: MountedSession, id: string) => btwTabView(state(), saved(session), session.key, id),
+    view: (session: MountedSession, id: string) => {
+      const stored = saved(session)
+      const view = btwChatView(state(), stored, session.key, id)
+
+      // Do not mount SessionPane until the queued identity write has reached the loaded session store.
+      if (
+        view.phase === "ready" &&
+        !stored?.some((chat) => chat.id === id && chat.forkID === view.chat.forkID && chat.prepared)
+      )
+        return { phase: "loading" } as const
+
+      return view
+    },
+    admitted: (session: MountedSession, id: string, created: number) =>
+      dispatch({ type: "chat.admitted", sessionKey: session.key, id, created }, session),
+    retry: (session: MountedSession, id: string) => activate(session, id, true),
     remove: (session: MountedSession, id: string) => {
-      setUnread(`${session.key}\n${id}`, undefined)
-      setDrafts(`${session.key}\n${id}`, undefined)
+      const view = btwChatView(untrack(state), saved(session), session.key, id)
+
+      // A restored tab can close before its panel activates and enters the machine.
+      if ("chat" in view && view.phase === "unbound" && view.chat.forkID)
+        void session.server.client.session.interrupt({ sessionID: view.chat.forkID }).catch(() => undefined)
+
       dispatch({ type: "chat.removed", sessionKey: session.key, id }, session)
     },
-    /** Ends the requests of sessions whose shell tab closed and forgets their chats. */
-    prune: (keep: ReadonlySet<string>) => {
-      Object.keys(unread)
-        .filter((key) => !keep.has(key.slice(0, key.lastIndexOf("\n"))))
-        .forEach((key) => setUnread(key, undefined))
-      Object.keys(drafts)
-        .filter((key) => !keep.has(key.slice(0, key.lastIndexOf("\n"))))
-        .forEach((key) => setDrafts(key, undefined))
-      dispatch({ type: "sessions.pruned", keep })
-    },
+    prune: (keep: ReadonlySet<string>) => dispatch({ type: "sessions.pruned", keep }),
   }
 }
 

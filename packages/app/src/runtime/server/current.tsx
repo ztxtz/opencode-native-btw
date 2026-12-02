@@ -1,4 +1,4 @@
-import { Show, type JSX, type ParentProps } from "solid-js"
+import { createContext, Show, useContext, type JSX, type ParentProps } from "solid-js"
 import { createSimpleContext } from "@opencode/ui/context"
 import { ServerConnection } from "./registry"
 import { useGlobal, type ServerCtx } from "./runtime"
@@ -48,7 +48,16 @@ export function ServerProvider(props: ParentProps<{ conn: ServerConnection.Any; 
   )
 }
 
+const ServerDataContext = createContext<ServerCtx["data"]>()
+
+/** Overrides only client data for an embedded session; transport, server identity and route remain unchanged. */
+export const ServerDataProvider = ServerDataContext.Provider
+
 export const useData = () => {
+  const data = useContext(ServerDataContext)
+
+  if (data) return data
+
   const server = useServer()
 
   return server.ctx.data

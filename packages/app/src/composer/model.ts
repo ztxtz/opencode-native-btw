@@ -2,13 +2,22 @@ import { ImagePreview } from "@opencode/ui/image-preview"
 import { useDialog } from "@opencode/ui/context/dialog"
 import type { ReferenceInfo, SessionInfo } from "@opencode/client/promise"
 import type { Links, MountedSession } from "@opencode/plugin/gui"
-import { createComponent, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
+import {
+  type Accessor,
+  createComponent,
+  createEffect,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  on,
+  onCleanup,
+} from "solid-js"
 import { Predicate } from "effect"
 import type { ComposerSuggestion } from "./types"
 import { createComposerEditor, type ComposerEditorModel } from "./editor/interaction"
 import { selectionFromLines, type SelectedLineRange, useFile } from "@/workspaces/files/model"
 import { useComments } from "@/composer/comments"
-import { useCommand } from "@/shell/commands/command"
+import { useCommand, type CommandOption } from "@/shell/commands/command"
 import { useLanguage } from "@/runtime/i18n/language"
 import { orderedSpeeds } from "@/providers/models/speed"
 import { usePluginHost } from "@/runtime/plugin/host"
@@ -48,7 +57,13 @@ const sendFailedTitle = {
   prompt: "prompt.toast.promptSendFailed.title",
 } as const
 
-export function createComposerModel(adapter: ComposerAdapter, options?: { queue?: ComposerQueue }): ComposerModel {
+export function createComposerModel(
+  adapter: ComposerAdapter,
+  options?: {
+    queue?: ComposerQueue
+    embedded?: { root: Accessor<HTMLElement | undefined>; excludeSlashCommands?: readonly string[] }
+  },
+): ComposerModel {
   const sdk = useWorkspaceLocation()
   const data = useData()
   const server = useServer()
@@ -67,6 +82,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
   const serverSDK = useServerSDK()
   const tabs = useTabs()
   const prompt = adapter.state
+  const commandPrefix = options?.embedded ? `embedded.${createUniqueId()}.` : ""
   // Editor actions write the captured store directly, rather than going through the context methods.
   createEffect(
     on(
@@ -268,15 +284,25 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
   ])
 
   const slashCommands = createMemo(() => [
-    ...(data.location.command.list({ directory: sdk().directory }) ?? []).map((item) => ({
-      id: `custom.${item.name}`,
-      trigger: item.name,
-      title: item.name,
-      description: item.description,
-      type: "custom" as const,
-    })),
+    ...(data.location.command.list({ directory: sdk().directory }) ?? [])
+      .filter((item) => !options?.embedded?.excludeSlashCommands?.includes(item.name))
+      .map((item) => ({
+        id: `custom.${item.name}`,
+        trigger: item.name,
+        title: item.name,
+        description: item.description,
+        type: "custom" as const,
+      })),
     ...command.options
-      .filter((item) => !item.disabled && !item.id.startsWith("suggested.") && item.slash)
+      .filter(
+        (item) =>
+          !item.disabled &&
+          !item.id.startsWith("suggested.") &&
+          item.slash &&
+          (!!options?.embedded || !(item.hidden && item.follows)) &&
+          (!options?.embedded ||
+            (item.id.startsWith(commandPrefix) && !options.embedded.excludeSlashCommands?.includes(item.slash))),
+      )
       .map((item) => ({
         id: item.id,
         trigger: item.slash!,
@@ -493,6 +519,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
       return () => command.trigger(selected.id, "slash")
     },
     attachments: {
+      root: options?.embedded?.root,
       picker: platform.openAttachmentPickerDialog,
       directory: () => sdk().directory,
       destination: useAttachmentDestination(adapter.controls),
@@ -616,7 +643,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
 
   Object.defineProperty(controller, "model", { get: () => adapter.controls().model })
 
-  command.register("composer-editor", () => [
+  const editorCommands = (): CommandOption[] => [
     {
       id: "file.attach",
       title: language.t("prompt.action.attachFile"),
@@ -661,7 +688,78 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
         (event.key === "Escape" && (!!options?.queue?.editing() || mode() === "shell")),
       onSelect: () => void submission.stop(),
     },
-  ])
+  ]
+
+  if (!options?.embedded)
+    command.register("composer-editor", () =>
+      editorCommands().map((item) => ({
+        ...item,
+        when: (event) =>
+          (!item.when || item.when(event)) &&
+          !(event.target instanceof Element && event.target.closest("[data-composer-drop-scope]")),
+      })),
+    )
+
+  if (options?.embedded) {
+    const cycleAgent = (direction: 1 | -1) => {
+      const agents = adapter.controls().agents
+      const index = agents.options.indexOf(agents.current ?? "")
+      const next = agents.options[(index + direction + agents.options.length) % agents.options.length]
+
+      if (next) agents.select(next)
+    }
+
+    // Distinct IDs keep the routed composer's commands registered. `follows` preserves user keybinds.
+    command.register(() =>
+      [
+        ...editorCommands(),
+        {
+          id: "model.choose",
+          title: language.t("command.model.choose"),
+          keybind: "mod+'",
+          slash: "model",
+          onSelect: async () => {
+            const { DialogSelectModel } = await import("@/providers/models/select-dialog")
+            void dialog.show(() => createComponent(DialogSelectModel, { model: adapter.controls().model.selection }))
+          },
+        },
+        {
+          id: "model.variant.cycle",
+          title: language.t("command.model.variant.cycle"),
+          keybind: "shift+mod+d",
+          onSelect: () => adapter.controls().model.selection.variant.cycle(),
+        },
+        {
+          id: "model.speed.cycle",
+          title: language.t("command.model.speed.cycle"),
+          slash: "speed",
+          disabled: !adapter.controls().model.selection.speed?.list().length,
+          onSelect: () => adapter.controls().model.selection.speed?.cycle(),
+        },
+        {
+          id: "agent.cycle",
+          title: language.t("command.agent.cycle"),
+          keybind: "mod+.",
+          slash: "agent",
+          disabled: !adapter.controls().agents.visible,
+          onSelect: () => cycleAgent(1),
+        },
+        {
+          id: "agent.cycle.reverse",
+          title: language.t("command.agent.cycle.reverse"),
+          keybind: "shift+mod+.",
+          disabled: !adapter.controls().agents.visible,
+          onSelect: () => cycleAgent(-1),
+        },
+      ].map((item) => ({
+        ...item,
+        id: `${commandPrefix}${item.id}`,
+        follows: item.id,
+        hidden: true,
+        target: item.id === "prompt.stop" ? editorElement : options.embedded!.root,
+      })),
+    )
+  }
 
   // SAFETY: the `model` getter defined on the controller above completes `ComposerModel`.
   return controller as ComposerModel

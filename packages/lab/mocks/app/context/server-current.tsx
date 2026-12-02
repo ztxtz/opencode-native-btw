@@ -64,6 +64,10 @@ type ActiveServerValue = {
 }
 
 const ServerContext = createContext<ActiveServerValue>()
+const ServerDataContext = createContext<ServerCtx["data"]>()
+
+/** Replaces only data for descendants; the active server and transport stay inherited. */
+export const ServerDataProvider = ServerDataContext.Provider
 
 export function useServer() {
   const active = useContext(ServerContext)
@@ -74,6 +78,10 @@ export function useServer() {
 }
 
 export function useData() {
+  const data = useContext(ServerDataContext)
+
+  if (data) return data
+
   return useServer().ctx.data
 }
 

@@ -1,10 +1,10 @@
 export default {
   "command.title": "Ask a side question",
-  "command.description": "Get a one-shot answer without adding to the conversation",
+  "command.description": "Start an independent side conversation with tools",
   "tab.title": "/btw",
   "tab.unread": "New answer",
   "question.required": "Add a question after /btw",
-  error: "Couldn’t answer that question",
+  error: "Couldn’t open the side conversation",
   "error.empty": "The model replied without any text.",
   retry: "Retry",
   copy: "Copy answer",
@@ -13,4 +13,6 @@ export default {
   "followup.hint": "Enter to send, Shift+Enter for a new line",
   "followup.retry": "Retry the last question before sending a follow-up.",
   "followup.send": "Send",
+  preparing: "Preparing side conversation…",
+  "legacy.title": "Earlier side conversation",
 }

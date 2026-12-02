@@ -4,7 +4,7 @@ export type BtwChatModel = {
   readonly variant?: string
 }
 
-/** One question and its eventual answer in an isolated side thread. */
+/** Historical tool-free exchange, retained for users who already used the old panel. */
 export type BtwTurn = {
   readonly question: string
   readonly answer?: string
@@ -14,405 +14,227 @@ export type BtwTurn = {
   readonly duration?: number
 }
 
-/** Root fields retain the original exchange; turns, when present, contains the full conversation. */
 export type BtwSavedChat = BtwTurn & {
   readonly id: string
   readonly turns?: readonly BtwTurn[]
+  /** Only threads created by the native runner may automatically submit their initial question. */
+  readonly native?: boolean
+  readonly firstMessageID?: string
+  readonly contextID?: string
+  readonly forkID?: string
+  readonly startTime?: number
+  readonly prepared?: boolean
 }
 
-type ChatInfo = {
-  readonly question: string
-  readonly created?: number
-  readonly agent?: string
-  readonly model?: BtwChatModel
-  readonly turns: readonly BtwTurn[]
+export type BtwThread =
+  | { readonly phase: "preparing"; readonly chat: BtwSavedChat; readonly attempt: number }
+  | { readonly phase: "ready"; readonly chat: BtwSavedChat }
+  | { readonly phase: "failed"; readonly chat: BtwSavedChat; readonly message: string }
+
+export type BtwState = {
+  readonly status: "active" | "disposed"
+  readonly issued: number
+  readonly sessions: ReadonlyMap<string, ReadonlyMap<string, BtwThread>>
 }
-
-/**
- * Why a chat has no answer. `interrupted` is a stored chat without an answer: a reload, closed session or disposed
- * plugin abandoned its request. `empty` is a reply without visible text (a tool call or reasoning only).
- */
-export type BtwFailure =
-  | { readonly reason: "interrupted" }
-  | { readonly reason: "empty" }
-  | { readonly reason: "error"; readonly message?: string }
-
-/**
- * A chat this plugin instance asked or retried. Chats it never touched are read from the session store, so a chat
- * shows its question, failure and Retry before the store loads.
- */
-export type BtwChat =
-  | (ChatInfo & { readonly status: "running"; readonly attempt: number; readonly started: number })
-  | (ChatInfo & { readonly status: "answered"; readonly answer: string; readonly duration: number })
-  | (ChatInfo & { readonly status: "failed"; readonly failure: BtwFailure })
-
-/** `issued` is the last attempt id handed out; chats are keyed by session key, then chat id. */
-export type BtwState =
-  | {
-      readonly status: "active"
-      readonly issued: number
-      readonly sessions: ReadonlyMap<string, ReadonlyMap<string, BtwChat>>
-    }
-  | { readonly status: "disposed" }
-
-type ActiveState = Extract<BtwState, { status: "active" }>
 
 export type BtwEvent =
+  | { readonly type: "chat.asked"; readonly sessionKey: string; readonly chat: BtwSavedChat }
   | {
-      readonly type: "chat.followed-up"
+      readonly type: "chat.activated"
       readonly sessionKey: string
-      readonly id: string
-      readonly question: string
-      readonly created: number
-      readonly saved?: BtwSavedChat
-      readonly agent?: string
-      readonly model?: BtwChatModel
+      readonly chat: BtwSavedChat
+      readonly retry?: boolean
     }
   | {
-      readonly type: "chat.asked"
-      readonly sessionKey: string
-      readonly id: string
-      readonly question: string
-      readonly created: number
-      readonly agent?: string
-      readonly model?: BtwChatModel
-    }
-  | {
-      readonly type: "chat.retried"
-      readonly sessionKey: string
-      readonly id: string
-      readonly now: number
-      /** The stored chat, once the session store has loaded. */
-      readonly saved?: BtwSavedChat
-      readonly agent?: string
-      readonly model?: BtwChatModel
-    }
-  | {
-      readonly type: "generate.succeeded"
+      readonly type: "fork.created"
       readonly sessionKey: string
       readonly id: string
       readonly attempt: number
-      readonly text: string
-      readonly now: number
+      readonly forkID: string
     }
+  | { readonly type: "fork.ready"; readonly sessionKey: string; readonly id: string; readonly attempt: number }
   | {
-      readonly type: "generate.failed"
+      readonly type: "fork.failed"
       readonly sessionKey: string
       readonly id: string
       readonly attempt: number
-      readonly message?: string
+      readonly message: string
     }
   | { readonly type: "chat.removed"; readonly sessionKey: string; readonly id: string }
+  | { readonly type: "chat.admitted"; readonly sessionKey: string; readonly id: string; readonly created: number }
   | { readonly type: "sessions.pruned"; readonly keep: ReadonlySet<string> }
   | { readonly type: "disposed" }
 
-/** Effects act on the session of the event that caused them. */
 export type BtwEffect =
-  | {
-      readonly type: "persist-question"
-      readonly id: string
-      readonly question: string
-      readonly created: number
-      readonly agent?: string
-      readonly model?: BtwChatModel
-    }
+  | { readonly type: "persist-chat"; readonly chat: BtwSavedChat }
   | { readonly type: "open-tab"; readonly id: string }
-  | {
-      readonly type: "generate"
-      readonly id: string
-      readonly attempt: number
-      readonly question: string
-      readonly history?: readonly BtwTurn[]
-    }
-  | { readonly type: "persist-turns"; readonly id: string; readonly turns: readonly BtwTurn[] }
-  | {
-      readonly type: "persist-answer"
-      readonly id: string
-      readonly answer: string
-      readonly duration: number
-      readonly agent?: string
-      readonly model?: BtwChatModel
-    }
+  | { readonly type: "bootstrap"; readonly chat: BtwSavedChat; readonly attempt: number }
+  | { readonly type: "abort"; readonly attempt: number; readonly reason?: "closed" }
+  | { readonly type: "interrupt-fork"; readonly forkID: string }
   | { readonly type: "delete-chat"; readonly id: string }
-  /** Ends the attempt's request, if it still runs. */
-  | { readonly type: "abort"; readonly attempt: number }
-
-export type BtwTransition = {
-  readonly state: BtwState
-  readonly effects: readonly BtwEffect[]
-}
 
 export function createBtwState(): BtwState {
   return { status: "active", issued: 0, sessions: new Map() }
 }
 
+export type BtwTransition = { readonly state: BtwState; readonly effects: readonly BtwEffect[] }
+
 export function transitionBtw(state: BtwState, event: BtwEvent): BtwTransition {
-  if (state.status === "disposed") return next(state)
+  if (state.status === "disposed") return { state, effects: [] }
 
   if (event.type === "disposed") {
-    return next({ status: "disposed" }, [...state.sessions.values()].flatMap(aborts))
+    return {
+      state: { ...state, status: "disposed" },
+      effects: [...state.sessions.values()].flatMap((threads) =>
+        [...threads.values()].flatMap((thread): BtwEffect[] =>
+          thread.phase === "preparing" ? [{ type: "abort", attempt: thread.attempt }] : [],
+        ),
+      ),
+    }
   }
 
-  if (event.type === "chat.asked") return asked(state, event)
+  if (event.type === "sessions.pruned") {
+    // Closing a routed shell must not stop independent server-owned side conversations.
+    const sessions = new Map([...state.sessions].filter(([key]) => event.keep.has(key)))
 
-  if (event.type === "chat.followed-up") return followedUp(state, event)
-
-  if (event.type === "chat.retried") return retried(state, event)
-
-  if (event.type === "chat.removed") return removed(state, event.sessionKey, event.id)
-
-  if (event.type === "sessions.pruned") return pruned(state, event.keep)
-
-  const chat = state.sessions.get(event.sessionKey)?.get(event.id)
-
-  if (chat?.status !== "running" || chat.attempt !== event.attempt) return next(state)
-
-  const info = { question: chat.question, created: chat.created, agent: chat.agent, model: chat.model, turns: chat.turns }
-  const abort: BtwEffect = { type: "abort", attempt: chat.attempt }
-
-  if (event.type === "generate.failed") {
-    const failure: BtwFailure = { reason: "error", message: event.message?.trim() || undefined }
-
-    return next(put(state, event.sessionKey, event.id, { ...info, status: "failed", failure }), [abort])
+    return {
+      state: { ...state, sessions },
+      effects: [...state.sessions].flatMap(([key, threads]) =>
+        event.keep.has(key)
+          ? []
+          : [...threads.values()].flatMap((thread): BtwEffect[] =>
+              thread.phase === "preparing" ? [{ type: "abort", attempt: thread.attempt }] : [],
+            ),
+      ),
+    }
   }
 
-  const answer = event.text.trim()
+  const id = event.type === "chat.asked" || event.type === "chat.activated" ? event.chat.id : event.id
+  const thread = state.sessions.get(event.sessionKey)?.get(id)
 
-  // A reply without visible text is a failure the user can retry, not an empty answer.
-  if (!answer) {
-    return next(put(state, event.sessionKey, event.id, { ...info, status: "failed", failure: { reason: "empty" } }), [
-      abort,
-    ])
+  if (event.type === "chat.admitted") {
+    if (!thread || thread.chat.startTime === event.created) return { state, effects: [] }
+
+    const chat = { ...thread.chat, startTime: event.created }
+
+    return {
+      state: put(state, event.sessionKey, id, { ...thread, chat }),
+      effects: [{ type: "persist-chat", chat }],
+    }
   }
 
-  const duration = Math.max(0, event.now - chat.started)
+  if (event.type === "chat.removed") {
+    const sessions = new Map(state.sessions)
+    const threads = new Map(sessions.get(event.sessionKey))
+    threads.delete(id)
+    sessions.set(event.sessionKey, threads)
 
-  const turns = chat.turns.map((turn, index) =>
-    index === chat.turns.length - 1 ? { ...turn, answer, duration } : turn,
-  )
+    return {
+      state: { ...state, sessions },
+      effects: [
+        ...(thread?.phase === "preparing"
+          ? [{ type: "abort", attempt: thread.attempt, reason: "closed" } as const]
+          : []),
+        ...(thread?.chat.forkID ? [{ type: "interrupt-fork", forkID: thread.chat.forkID } as const] : []),
+        { type: "delete-chat", id },
+      ],
+    }
+  }
 
-  const last = turns.at(-1)
+  if (event.type === "chat.asked" || event.type === "chat.activated") {
+    if (thread && (thread.phase !== "failed" || event.type !== "chat.activated" || !event.retry))
+      return { state, effects: [] }
+    const chat = thread?.chat ?? event.chat
+    const attempt = state.issued + 1
+    const effects: BtwEffect[] = [{ type: "persist-chat", chat }]
 
-  return next(put(state, event.sessionKey, event.id, { ...info, turns, status: "answered", answer, duration }), [
-    abort,
-    turns.length > 1
-      ? { type: "persist-turns", id: event.id, turns }
-      : { type: "persist-answer", id: event.id, answer, duration, agent: last?.agent, model: last?.model },
-  ])
+    if (event.type === "chat.asked") effects.push({ type: "open-tab", id })
+    effects.push({ type: "bootstrap", chat, attempt })
+
+    return {
+      state: put({ ...state, issued: attempt }, event.sessionKey, id, { phase: "preparing", chat, attempt }),
+      effects,
+    }
+  }
+
+  if (thread?.phase !== "preparing" || thread.attempt !== event.attempt) return { state, effects: [] }
+
+  if (event.type === "fork.created") {
+    const chat = { ...thread.chat, forkID: event.forkID }
+
+    return {
+      state: put(state, event.sessionKey, id, { ...thread, chat }),
+      effects: [{ type: "persist-chat", chat }],
+    }
+  }
+
+  const chat = event.type === "fork.ready" ? { ...thread.chat, prepared: true } : thread.chat
+
+  return {
+    state: put(
+      state,
+      event.sessionKey,
+      id,
+      event.type === "fork.ready"
+        ? { phase: "ready", chat }
+        : { phase: "failed", chat: thread.chat, message: event.message },
+    ),
+    effects:
+      event.type === "fork.ready"
+        ? [
+            { type: "persist-chat", chat },
+            { type: "abort", attempt: thread.attempt },
+          ]
+        : [{ type: "abort", attempt: thread.attempt }],
+  }
 }
-
-export type BtwTabView =
-  | { readonly status: "loading" }
-  | { readonly status: "missing" }
-  | { readonly status: "ready"; readonly question: string }
 
 export type BtwChatView =
-  | { readonly phase: "loading" }
-  | { readonly phase: "missing" }
-  | (ChatInfo & { readonly phase: "running" })
-  | (ChatInfo & { readonly phase: "failed"; readonly failure: BtwFailure })
-  | (ChatInfo & { readonly phase: "answered"; readonly answer: string; readonly duration?: number })
+  | { readonly phase: "loading" | "missing" }
+  | { readonly phase: "unbound"; readonly chat: BtwSavedChat }
+  | BtwThread
 
-/** What a chat's tab shows. `saved` is the session store's chats, undefined until it loads. */
-export function btwTabView(
-  state: BtwState,
-  saved: readonly BtwSavedChat[] | undefined,
-  sessionKey: string,
-  id: string,
-): BtwTabView {
-  const chat = liveChat(state, sessionKey, id) ?? saved?.find((item) => item.id === id)
-
-  if (chat) return { status: "ready", question: chat.question }
-
-  return saved ? { status: "missing" } : { status: "loading" }
-}
-
-/** What a chat's panel shows. `saved` is the session store's chats, undefined until it loads. */
 export function btwChatView(
   state: BtwState,
   saved: readonly BtwSavedChat[] | undefined,
   sessionKey: string,
   id: string,
 ): BtwChatView {
-  const live = liveChat(state, sessionKey, id)
+  const live = state.sessions.get(sessionKey)?.get(id)
 
-  if (live) {
-    const info = { question: live.question, created: live.created, agent: live.agent, model: live.model, turns: live.turns }
-
-    if (live.status === "running") return { ...info, phase: "running" }
-
-    if (live.status === "failed") return { ...info, phase: "failed", failure: live.failure }
-
-    return { ...info, phase: "answered", answer: live.answer, duration: live.duration }
-  }
+  if (live) return live
 
   if (!saved) return { phase: "loading" }
-  const stored = saved.find((item) => item.id === id)
 
-  if (!stored) return { phase: "missing" }
-  const turns = chatTurns(stored)
-  const last = turns.at(-1) ?? stored
-  const info = { question: stored.question, created: stored.created, agent: stored.agent, model: stored.model, turns }
-  const answer = last.answer?.trim()
+  const chat = saved.find((item) => item.id === id)
 
-  if (answer) return { ...info, phase: "answered", answer, duration: last.duration }
-
-  // Builds before this machine stored a blank reply as the answer.
-  return { ...info, phase: "failed", failure: { reason: last.answer === undefined ? "interrupted" : "empty" } }
+  return chat ? { phase: "unbound", chat } : { phase: "missing" }
 }
 
-function asked(state: ActiveState, event: Extract<BtwEvent, { type: "chat.asked" }>) {
-  const question = event.question.trim()
+export type BtwTabView =
+  | { readonly status: "loading" | "missing" }
+  | { readonly status: "ready"; readonly question: string }
 
-  if (!question || state.sessions.get(event.sessionKey)?.has(event.id)) return next(state)
-  const attempt = state.issued + 1
-  const info = { question, created: event.created, agent: event.agent, model: event.model }
+export function btwTabView(
+  state: BtwState,
+  saved: readonly BtwSavedChat[] | undefined,
+  sessionKey: string,
+  id: string,
+): BtwTabView {
+  const view = btwChatView(state, saved, sessionKey, id)
 
-  return next(
-    put({ ...state, issued: attempt }, event.sessionKey, event.id, {
-      ...info,
-      turns: [info],
-      status: "running",
-      attempt,
-      started: event.created,
-    }),
-    [
-      { type: "persist-question", id: event.id, ...info },
-      { type: "open-tab", id: event.id },
-      { type: "generate", id: event.id, attempt, question },
-    ],
-  )
+  return "chat" in view ? { status: "ready", question: view.chat.question } : { status: view.phase }
 }
 
-// A stored chat this instance never asked (one restored after a reload) is retryable once the store has loaded.
-function retried(state: ActiveState, event: Extract<BtwEvent, { type: "chat.retried" }>) {
-  const live = state.sessions.get(event.sessionKey)?.get(event.id)
-  const chat = live ?? event.saved
+export function btwLegacyTurns(chat: BtwSavedChat): readonly BtwTurn[] {
+  if (chat.native) return []
 
-  if (!chat || (live && live.status !== "failed")) return next(state)
-  const previous = chatTurns(chat)
-  const last = previous.at(-1)
-
-  if (!last || (!live && last.answer?.trim())) return next(state)
-  const attempt = state.issued + 1
-
-  const turns = previous.map((turn, index) =>
-    index === previous.length - 1
-      ? { ...turn, answer: undefined, agent: event.agent ?? turn.agent, model: event.model ?? turn.model }
-      : turn,
-  )
-
-  return next(
-    put({ ...state, issued: attempt }, event.sessionKey, event.id, {
-      status: "running",
-      attempt,
-      started: event.now,
-      question: chat.question,
-      created: chat.created,
-      agent: chat.agent,
-      model: chat.model,
-      turns,
-    }),
-    [
-      turns.length > 1
-        ? { type: "generate", id: event.id, attempt, question: last.question, history: turns.slice(0, -1) }
-        : { type: "generate", id: event.id, attempt, question: last.question },
-    ],
-  )
+  return chat.turns?.length ? chat.turns : [chat]
 }
 
-function followedUp(state: ActiveState, event: Extract<BtwEvent, { type: "chat.followed-up" }>) {
-  const question = event.question.trim()
-  const live = state.sessions.get(event.sessionKey)?.get(event.id)
-  const chat = live ?? event.saved
-
-  if (!question || !chat || (live && live.status !== "answered")) return next(state)
-  const previous = chatTurns(chat)
-
-  if (!previous.at(-1)?.answer?.trim()) return next(state)
-  const attempt = state.issued + 1
-  const turns = [...previous, { question, created: event.created, agent: event.agent, model: event.model }]
-
-  return next(
-    put({ ...state, issued: attempt }, event.sessionKey, event.id, {
-      question: chat.question,
-      created: chat.created,
-      agent: chat.agent,
-      model: chat.model,
-      turns,
-      status: "running",
-      attempt,
-      started: event.created,
-    }),
-    [
-      { type: "persist-turns", id: event.id, turns },
-      { type: "generate", id: event.id, attempt, question, history: previous },
-    ],
-  )
-}
-
-function chatTurns(chat: BtwTurn & { readonly turns?: readonly BtwTurn[] }): readonly BtwTurn[] {
-  if (chat.turns?.length) return chat.turns
-
-  return [{
-    question: chat.question,
-    answer: chat.answer,
-    created: chat.created,
-    agent: chat.agent,
-    model: chat.model,
-    duration: chat.duration,
-  }]
-}
-
-function removed(state: ActiveState, sessionKey: string, id: string) {
-  const chats = state.sessions.get(sessionKey)
-  const chat = chats?.get(id)
-  const remove: BtwEffect = { type: "delete-chat", id }
-
-  if (!chats || !chat) return next(state, [remove])
-  const rest = new Map(chats)
-  rest.delete(id)
+function put(state: BtwState, key: string, id: string, thread: BtwThread): BtwState {
   const sessions = new Map(state.sessions)
-
-  if (rest.size === 0) sessions.delete(sessionKey)
-
-  if (rest.size > 0) sessions.set(sessionKey, rest)
-
-  return next(
-    { ...state, sessions },
-    chat.status === "running" ? [{ type: "abort", attempt: chat.attempt }, remove] : [remove],
-  )
-}
-
-// A closed session's requests end; its stored chats without an answer read as interrupted when it opens again.
-function pruned(state: ActiveState, keep: ReadonlySet<string>) {
-  const gone = [...state.sessions.keys()].filter((key) => !keep.has(key))
-
-  if (gone.length === 0) return next(state)
-
-  return next(
-    { ...state, sessions: new Map([...state.sessions].filter(([key]) => keep.has(key))) },
-    gone.flatMap((key) => aborts(state.sessions.get(key) ?? new Map())),
-  )
-}
-
-function aborts(chats: ReadonlyMap<string, BtwChat>): BtwEffect[] {
-  return [...chats.values()].flatMap((chat): BtwEffect[] =>
-    chat.status === "running" ? [{ type: "abort", attempt: chat.attempt }] : [],
-  )
-}
-
-function liveChat(state: BtwState, sessionKey: string, id: string) {
-  return state.status === "active" ? state.sessions.get(sessionKey)?.get(id) : undefined
-}
-
-function put(state: ActiveState, sessionKey: string, id: string, chat: BtwChat): ActiveState {
-  const sessions = new Map(state.sessions)
-  sessions.set(sessionKey, new Map(state.sessions.get(sessionKey)).set(id, chat))
+  sessions.set(key, new Map(sessions.get(key)).set(id, thread))
 
   return { ...state, sessions }
-}
-
-function next(state: BtwState, effects: readonly BtwEffect[] = []): BtwTransition {
-  return { state, effects }
 }

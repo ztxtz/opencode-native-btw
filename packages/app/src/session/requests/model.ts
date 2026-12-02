@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
+import { type Accessor, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
 import {
   isPermissionNotFoundError,
   type FormInfo,
@@ -35,8 +35,9 @@ import {
   type PermissionReplyState,
 } from "./permission-machine"
 
-export function createSessionRequestModel() {
+export function createSessionRequestModel(options?: { sessionID: Accessor<string | undefined> }) {
   const params = useParams()
+  const sessionID = options?.sessionID ?? (() => params.id)
   const sdk = useWorkspaceLocation()
   const serverSDK = useServerSDK()
   const data = useData()
@@ -56,7 +57,7 @@ export function createSessionRequestModel() {
   })
 
   createEffect(() => {
-    if (!params.id || serverSDK.connection.status() !== "connected") return
+    if (!sessionID() || serverSDK.connection.status() !== "connected") return
     void data.shell.sync({ directory: sdk().directory }).catch(() => undefined)
   })
 
@@ -64,8 +65,8 @@ export function createSessionRequestModel() {
   // keeps every session update in a large subagent tree from re-requesting them.
   const requestSessions = createMemo(
     () =>
-      sessionTreeIDs(data.session.list(), params.id).filter(
-        (id) => id === params.id || sessionMayHoldRequests(data, id),
+      sessionTreeIDs(data.session.list(), sessionID()).filter(
+        (id) => id === sessionID() || sessionMayHoldRequests(data, id),
       ),
     [],
     { equals: (a, b) => a.join() === b.join() },
@@ -82,12 +83,12 @@ export function createSessionRequestModel() {
   })
 
   const formRequest = createMemo((): FormInfo | undefined => {
-    return sessionFormRequest(data.session.list(), data.session.form.list, params.id)
+    return sessionFormRequest(data.session.list(), data.session.form.list, sessionID())
   })
 
   // MCP elicitations are owned by the Location rather than a Session, so they are listed per Location.
   const location = createMemo(() => {
-    const id = params.id
+    const id = sessionID()
 
     return id ? data.session.get(id)?.location : undefined
   })
@@ -100,7 +101,7 @@ export function createSessionRequestModel() {
   })
 
   const websearch = createWebSearchRequest({
-    owner: () => params.id,
+    owner: sessionID,
     connected: () => serverSDK.connection.status() === "connected",
     request: () => {
       const form = formRequest()
@@ -141,7 +142,7 @@ export function createSessionRequestModel() {
   })
 
   const permissionRequest = createMemo((): PermissionRequest | undefined => {
-    const id = params.id
+    const id = sessionID()
 
     const enabled = settings.permissions.autoApproves(
       projectSettingsKey(serverSDK.scope, id ? data.session.get(id)?.projectID : undefined),
@@ -156,7 +157,7 @@ export function createSessionRequestModel() {
   })
 
   const blocked = createMemo(() => {
-    const id = params.id
+    const id = sessionID()
 
     if (!id) return false
 
@@ -164,7 +165,7 @@ export function createSessionRequestModel() {
   })
 
   const primary = () => {
-    const id = params.id
+    const id = sessionID()
 
     return !!id && !data.session.get(id)?.parentID
   }
@@ -196,15 +197,15 @@ export function createSessionRequestModel() {
   onCleanup(stopJobs)
 
   createEffect(() => {
-    const sessionID = params.id
+    const id = sessionID()
 
-    if (!sessionID || serverSDK.connection.status() !== "connected") return
+    if (!id || serverSDK.connection.status() !== "connected") return
     const updates = new Map<string, JobInfo>()
     jobUpdates = updates
     void serverSDK.api.experimental.job
-      .list({ sessionID, descendants: true, status: "running" })
+      .list({ sessionID: id, descendants: true, status: "running" })
       .then((list) => {
-        if (jobUpdates === updates && params.id === sessionID) setJobs(mergeJobList(list, updates))
+        if (jobUpdates === updates && sessionID() === id) setJobs(mergeJobList(list, updates))
       })
       .catch(() => undefined)
       .finally(() => {
@@ -213,7 +214,7 @@ export function createSessionRequestModel() {
   })
 
   const running = createSessionBackground({
-    sessionID: () => params.id,
+    sessionID,
     messages: data.session.message.list,
     sessions: data.session.list,
     status: data.session.status,
@@ -230,10 +231,10 @@ export function createSessionRequestModel() {
 
   const moveToBackground = async () => {
     if (!primary()) return
-    const sessionID = params.id
+    const id = sessionID()
 
-    if (!sessionID) return
-    await serverSDK.api.session.background({ sessionID }).catch((error) => {
+    if (!id) return
+    await serverSDK.api.session.background({ sessionID: id }).catch((error) => {
       showToast({
         title: language.t("common.requestFailed"),
         description: error instanceof Error ? error.message : String(error),
@@ -242,7 +243,7 @@ export function createSessionRequestModel() {
   }
 
   const steer = createSteerBackground({
-    sessionID: () => params.id,
+    sessionID,
     blocking,
     move: (sessionID) => serverSDK.api.session.background({ sessionID }),
   })

@@ -1,4 +1,4 @@
-import { onCleanup, onMount } from "solid-js"
+import { type Accessor, createEffect, onCleanup, onMount } from "solid-js"
 import { makeEventListener } from "@solid-primitives/event-listener"
 import { createBlobReference } from "@/runtime/persistence/drafts"
 import { dragOutText, draggingOut } from "@/runtime/platform/drag-out"
@@ -17,6 +17,7 @@ type PromptTarget = {
 }
 
 export type ComposerAttachmentConfig = {
+  root?: Accessor<HTMLElement | undefined>
   picker?: (
     options: { defaultPath?: string; multiple?: boolean; accept?: string[] },
     onFile: (file: File) => Promise<boolean>,
@@ -210,8 +211,12 @@ export function createComposerAttachments(
   }
 
   const handleDrop = async (event: DragEvent) => {
+    if (!ownsDrag(event)) return
+
     if (input.isDialogActive()) return
     event.preventDefault()
+
+    if (input.root) event.stopPropagation()
     clearDrag()
 
     const plainText =
@@ -231,22 +236,47 @@ export function createComposerAttachments(
     if (files) await addAttachments(Array.from(files))
   }
 
+  const ownsDrag = (event: DragEvent) => {
+    const root = input.root?.()
+    const scope = event.target instanceof Element ? event.target.closest("[data-composer-drop-scope]") : undefined
+
+    return input.root ? !!root && scope === root : !scope
+  }
+
   onMount(() => {
     const cancel = input.onDragCancel?.(clearDrag)
 
     if (cancel) onCleanup(cancel)
-    makeEventListener(document, "dragover", (event) => {
+  })
+
+  createEffect(() => {
+    const root = input.root?.()
+
+    if (input.root && !root) return
+    root?.setAttribute("data-composer-drop-scope", "")
+    onCleanup(() => root?.removeAttribute("data-composer-drop-scope"))
+    const target = root ?? document
+
+    makeEventListener(target, "dragover", (event: DragEvent) => {
+      if (!ownsDrag(event)) return
+
       if (input.isDialogActive()) return
       event.preventDefault()
+
+      if (root) event.stopPropagation()
       input.setDraggingType(dragType(event.dataTransfer))
     })
-    makeEventListener(document, "dragleave", (event) => {
+    makeEventListener(target, "dragleave", (event: DragEvent) => {
+      if (!ownsDrag(event)) return
+
+      if (root && event.relatedTarget instanceof Node && !root.contains(event.relatedTarget)) return clearDrag()
+
       if (!input.isDialogActive() && !event.relatedTarget) clearDrag()
     })
-    makeEventListener(document, "keydown", (event) => {
+    makeEventListener(target, "keydown", (event: KeyboardEvent) => {
       if (event.key === "Escape") clearDrag()
     })
-    makeEventListener(document, "drop", handleDrop)
+    makeEventListener(target, "drop", handleDrop)
   })
 
   return {

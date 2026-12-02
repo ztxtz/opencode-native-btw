@@ -1,4 +1,4 @@
-import { createEffect, onCleanup, untrack } from "solid-js"
+import { createEffect, createRoot, onCleanup, untrack } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import type { PermissionRequest } from "@opencode/client/promise"
 import type { Data } from "@opencode/client/solid"
@@ -270,5 +270,22 @@ export function createPermissionAutoApprover(input: { sdk: ServerSDK; data: Data
   return {
     /** The auto-approve lifecycle of one permission request. Reactive. */
     state: (requestID: string) => requests[requestID] ?? INITIAL_AUTO_APPROVE_STATE,
+    /**
+     * Includes a separately owned cache in this server's existing approval lifecycle. Dispose the observer with the
+     * cache. Requests retain the same per-project rules, retries and deduplication as requests in the shared cache.
+     */
+    observe(data: Pick<Data, "session">) {
+      return createRoot((dispose) => {
+        createEffect(() => {
+          if (!enabled()) return
+
+          for (const session of data.session.list()) {
+            for (const request of data.session.permission.list(session.id) ?? []) approve(request, session.projectID)
+          }
+        })
+
+        return dispose
+      })
+    },
   }
 }

@@ -383,6 +383,8 @@ export function createServerSessionEntries(props: {
     const category = search ? props.category() : props.recentCategory()
 
     return sessions.flatMap((session) => {
+      if (session.metadata?.hidden === true) return []
+
       if (session.time.archived && !(search && props.includeArchived)) return []
 
       const project = projectForSession(session, projects)

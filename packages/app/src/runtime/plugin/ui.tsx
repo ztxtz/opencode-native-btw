@@ -1,5 +1,6 @@
-import { children, For, Show } from "solid-js"
-import type { Ui, UiMenuItem } from "@opencode/plugin/gui"
+import { children, For, lazy, Show, Suspense } from "solid-js"
+import type { UiMenuItem } from "@opencode/plugin/gui"
+import type { BuiltinUi } from "@opencode/plugin/gui/builtin"
 import { Markdown } from "@opencode/session-ui/markdown"
 import { MarkdownProvider } from "@opencode/session-ui/context/markdown"
 import { Button } from "@opencode/ui/button"
@@ -16,11 +17,19 @@ import { Tooltip } from "@opencode/ui/tooltip"
 
 const loaderSize = { small: 14, normal: 16, large: 20 }
 
+const SessionPane = lazy(() => import("@/session/embedded/pane"))
+
 /**
  * `Ui`: the app's components behind the SDK's small, stable props. Each maps those props onto the real component, so
  * a plugin renders exactly what the app renders. The components keep no state of their own.
  */
-export const ui: Ui = {
+export const ui: BuiltinUi = {
+  SessionPane: (props) => (
+    // The local boundary suspends only this pane while its native UI chunk loads.
+    <Suspense>
+      <SessionPane {...props} />
+    </Suspense>
+  ),
   Icon: (props) => <Icon name={props.name} size={props.size} class={props.class} />,
   Button: (props) => (
     <Button

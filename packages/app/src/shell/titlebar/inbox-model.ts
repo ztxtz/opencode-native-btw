@@ -260,6 +260,7 @@ export function createSessionInbox(options: { archived?: boolean } = {}) {
 
         return data.session
           .apply(sessions)
+          .filter((session) => session.metadata?.hidden !== true)
           .map((session): InboxEntry => {
             const project = projectSettingsKey(item.ctx.sdk.scope, session.projectID)
             const requests = sessionRequests(item.ctx, session.id, true, settings.permissions.autoApproves(project))

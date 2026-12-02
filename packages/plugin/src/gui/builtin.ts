@@ -394,6 +394,66 @@ export interface BuiltinLocale extends Locale {
   setDirection(direction: "ltr" | "rtl"): void
 }
 
+/** Explicit inputs for a built-in's route-independent native session conversation. */
+export interface BuiltinSessionPaneProps {
+  /** Existing session on the panel's current server. Changing it disposes the previous pane without interrupting its run. */
+  readonly sessionID: string
+  /** First user message to display; copied history before it is hidden. Omit to display the whole session. */
+  readonly firstMessageID?: string
+  /**
+   * Confirmed server admission time of the first displayed message, used outside its loaded history page. When set,
+   * neither initialPrompt nor initialContext is admitted again; keep their ids for transcript filtering.
+   */
+  readonly startTime?: number
+  /** Whether the panel is visible. Hidden panes keep their cache but never claim keyboard focus or commands. */
+  readonly visible: boolean
+  /** Slash command names omitted by the owner, for example commands that would recursively open its own panel. */
+  readonly excludeSlashCommands?: readonly string[]
+  /** Stable initial user input, admitted idempotently after history loads only while startTime is absent. */
+  readonly initialPrompt?: {
+    /** Client-minted inbox identity; reuse it unchanged after reload or failure. */
+    readonly id: string
+    /** User-authored prompt text. Never populated from historical questions to replay their actions. */
+    readonly text: string
+  }
+  /** Historical reference, admitted as synthetic, admit-only input before the initial prompt only while startTime is absent. */
+  readonly initialContext?: {
+    /** Stable synthetic inbox identity, distinct from every user input identity. */
+    readonly id: string
+    /** Read-only historical reference supplied by the owning plugin. */
+    readonly text: string
+  }
+  /**
+   * Receives the server's admission watermark, including when a stable initial prompt was already admitted. With
+   * initialContext alone, reports that reference's watermark so subsequent history pages remain visible.
+   * @param input - The admitted input identity and server creation time.
+   */
+  readonly onInitialPrompt?: (input: {
+    /** The stable initial input identity. */
+    readonly id: string
+    /** Its server admission time in epoch milliseconds. */
+    readonly created: number
+  }) => void
+  /** Read-only content above the native transcript, such as a plugin's legacy archived exchanges. */
+  readonly prefix?: JSX.Element
+}
+
+type WindowUi = Context["ui"]
+
+/** Host components available only to built-ins; no host implementation is imported by a plugin. */
+export interface BuiltinUi extends WindowUi {
+  /**
+   * Embeds an existing session's native transcript, tool rows, request docks and full composer without navigating.
+   * It owns a private session cache and persisted draft; errors remain local and retryable. It never autofocuses.
+   * @param props - Explicit session identity, visibility and optional initial admission.
+   * @example
+   * ```tsx
+   * <Ui.SessionPane sessionID={fork.id} firstMessageID={input.id} visible={panel.visible()} />
+   * ```
+   */
+  readonly SessionPane: (props: BuiltinSessionPaneProps) => JSX.Element
+}
+
 /** The window context as the app's host builds it for every plugin, with the members only built-ins use. */
 export interface BuiltinContext extends Context {
   /**
@@ -411,6 +471,8 @@ export interface BuiltinContext extends Context {
   readonly layout: BuiltinLayout
   /** Stores whose older homes may be parts of shared app keys. */
   readonly storage: BuiltinStorage
+  /** Native host components, including a route-independent session pane. */
+  readonly ui: BuiltinUi
 }
 
 /**
